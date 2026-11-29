@@ -1,4 +1,4 @@
-version: '3.8'
+version: "3.8"
 
 services:
   prometheus:
@@ -6,6 +6,8 @@ services:
     container_name: prometheus
     ports:
       - "9090:9090"
+    environment:
+      - METRICS_TOKEN=${METRICS_TOKEN:-}
     volumes:
       - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
       - ./infra/monitoring/prometheus-rules.yml:/etc/prometheus/prometheus-rules.yml
@@ -17,50 +19,14 @@ services:
       - '--web.console.templates=/usr/share/prometheus/consoles'
       - '--web.enable-lifecycle'
     restart: unless-stopped
-    networks:
-      - monitoring
-    depends_on:
-      - alertmanager
-
-  alertmanager:
-    image: prom/alertmanager:latest
-    container_name: alertmanager
-    ports:
-      - "9093:9093"
-    volumes:
-      - ./infra/monitoring/alertmanager/config.yml:/etc/alertmanager/alertmanager.yml
-      - alertmanager_data:/alertmanager
-    command:
-      - '--config.file=/etc/alertmanager/alertmanager.yml'
-      - '--storage.path=/alertmanager'
-    restart: unless-stopped
-    networks:
-      - monitoring
-
-  grafana:
-    image: grafana/grafana:latest
-    container_name: grafana
-    ports:
-      - "3002:3000"
     environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-      - GF_USERS_ALLOW_SIGN_UP=false
-      - GF_UNIFIED_ALERTING_ENABLED=true
-    volumes:
-      - grafana_data:/var/lib/grafana
-      - ./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning
-      - ./infra/monitoring/grafana/dashboards:/var/lib/grafana/dashboards
-    restart: unless-stopped
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686" # Jaeger UI
+      - "4317:4317" # OTLP gRPC receiver
+      - "4318:4318" # OTLP HTTP receiver
     networks:
       - monitoring
-    depends_on:
-      - prometheus
-
-volumes:
-  prometheus_data:
-  alertmanager_data:
-  grafana_data:
 
 networks:
   monitoring:

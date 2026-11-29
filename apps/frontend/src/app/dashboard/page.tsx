@@ -247,7 +247,7 @@ export default function DashboardPage() {
   return (
     <ProtectedRoute>
       <OnboardingWizard />
-      <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-10">
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-10 bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100">
         {/* ── Header ── */}
         <section>
           {isLoading ? (
@@ -266,7 +266,7 @@ export default function DashboardPage() {
         </section>
 
         {error && (
-          <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-700 dark:border-red-700 dark:bg-red-900/20">
+          <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-red-700 dark:border-red-700 dark:bg-red-900/20 dark:text-red-300">
             {t('loadError')}
           </div>
         )}
@@ -305,15 +305,17 @@ export default function DashboardPage() {
                     {enrollment.bundle?.title}
                   </h3>
                   <div className="mt-2 flex items-center justify-between text-sm">
-                    <span className="text-gray-500">
+                    <span className="text-gray-500 dark:text-gray-400">
                       {t('coursesCount', { count: enrollment.bundle?.courses?.length ?? 0 })}
                     </span>
                     {enrollment.completedAt ? (
-                      <span className="text-green-600 font-bold flex items-center">
-                        <CheckCircle2 className="w-4 h-4 mr-1" /> {t('completed')}
+                      <span className="text-emerald-600 dark:text-emerald-400 font-bold flex items-center gap-1">
+                        <CheckCircle2 className="h-4 w-4" /> {t('completed')}
                       </span>
                     ) : (
-                      <span className="text-blue-600 font-bold">{t('inProgress')}</span>
+                      <span className="text-blue-600 dark:text-blue-400 font-bold">
+                        {t('inProgress')}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -339,13 +341,17 @@ export default function DashboardPage() {
                   >
                     <h3 className="font-bold text-gray-900 dark:text-white">{lp?.title}</h3>
                     <div className="mt-2 flex items-center justify-between text-sm">
-                      <span className="text-gray-500">{t('coursesCount', { count: total })}</span>
+                      <span className="text-gray-500 dark:text-gray-400">
+                        {t('coursesCount', { count: total })}
+                      </span>
                       {enrollment.completedAt ? (
-                        <span className="text-green-600 font-bold flex items-center">
-                          <CheckCircle2 className="w-4 h-4 mr-1" /> {t('completed')}
+                        <span className="text-emerald-600 dark:text-emerald-400 font-bold flex items-center gap-1">
+                          <CheckCircle2 className="h-4 w-4" /> {t('completed')}
                         </span>
                       ) : (
-                        <span className="text-purple-600 font-bold">{t('inProgress')}</span>
+                        <span className="text-purple-600 dark:text-purple-400 font-bold">
+                          {t('inProgress')}
+                        </span>
                       )}
                     </div>
                   </div>
@@ -364,7 +370,7 @@ export default function DashboardPage() {
               </h2>
               <Link
                 href="/recommendations"
-                className="text-sm text-blue-600 hover:text-blue-700 dark:text-blue-400"
+                className="text-sm text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300"
               >
                 {t('viewAll')} →
               </Link>
@@ -429,7 +435,7 @@ export default function DashboardPage() {
               enrolledCourses.map((course) => (
                 <div
                   key={course.id}
-                  className="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4 flex items-center gap-4"
+                  className="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4 flex items-center gap-4 transition-colors"
                 >
                   <CircularProgress value={course.progressPct} size={72} strokeWidth={7} />
                   <div className="flex-1 min-w-0">
@@ -469,7 +475,7 @@ export default function DashboardPage() {
               <span className="sr-only"> {t('credentialCountLabel')}</span>
             </span>
           </h2>
-          <div className="mt-3 space-y-2 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4">
+          <div className="mt-3 space-y-2 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 p-4 transition-colors">
             {isLoading ? (
               Array.from({ length: 3 }).map((_, idx) => (
                 <Skeleton key={idx} className="w-full h-6" />
@@ -480,7 +486,7 @@ export default function DashboardPage() {
               recentCredentials.map((cred) => (
                 <div
                   key={cred.id}
-                  className="flex justify-between items-center text-sm text-gray-700 dark:text-gray-300"
+                  className="flex justify-between items-center text-sm text-gray-700 dark:text-gray-300 border-b border-gray-100 dark:border-gray-800 last:border-0 pb-1.5 last:pb-0"
                 >
                   <span>
                     {cred.course?.title ??

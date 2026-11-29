@@ -2,8 +2,8 @@ import './tracing';
 import './instrument';
 import * as compression from 'compression';
 import * as express from 'express';
+import * as helmet from 'helmet';
 import { NestFactory } from '@nestjs/core';
-import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { ValidationPipe, Logger, BadRequestException } from '@nestjs/common';
@@ -170,12 +170,44 @@ async function bootstrap() {
   logger.log(`Nest application initialized in ${Date.now() - startupStartedAt}ms`);
   app.enableShutdownHooks();
 
+  // #1390: Trust the first proxy hop so req.ip reflects the real client IP
+  // behind load balancers. Required for the admin IP allowlist to work.
+  app.set('trust proxy', 1);
+
   // #1026: Handle SIGTERM/SIGINT for graceful shutdown.
   registerGracefulShutdown(app, logger);
 
   // #1008: Reject request bodies larger than the global limit with 413.
   app.use(express.json({ limit: BODY_SIZE_LIMIT }));
   app.use(express.urlencoded({ extended: true, limit: BODY_SIZE_LIMIT }));
+
+  // #1296: Helmet security headers - CSP, HSTS, X-Frame-Options, etc.
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'", "'unsafe-inline'"],
+          imgSrc: ["'self'", 'data:', 'https:'],
+          fontSrc: ["'self'"],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+          baseUri: ["'self'"],
+          formAction: ["'self'"],
+        },
+      },
+      hsts: {
+        maxAge: 31536000, // 1 year in seconds
+        includeSubDomains: true,
+        preload: true,
+      },
+      frameguard: { action: 'deny' },
+      noSniff: true,
+      xssFilter: true,
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+    }),
+  );
 
   // #1010: ETag support for GET responses (conditional requests → 304).
   app.use(etagMiddleware);
@@ -206,7 +238,7 @@ async function bootstrap() {
   app.use((req, res, next) => correlationId.use(req, res, next));
   app.use((req, res, next) => requestValidation.use(req, res, next));
 
-  app.setGlobalPrefix('v1', { exclude: ['health', 'health/live', 'health/ready', 'health/startup', 'health/environment', 'health/version'] });
+  app.setGlobalPrefix('v1', { exclude: ['health', 'health/live', 'health/ready', 'health/startup', 'health/environment', 'health/version', 'metrics'] });
   app.useGlobalPipes(
     new ValidationPipe({
       // Strip properties not declared in the DTO

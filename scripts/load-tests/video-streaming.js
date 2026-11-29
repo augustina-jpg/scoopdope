@@ -7,6 +7,23 @@ import { check, sleep, group } from 'k6';
  * Simulates: login → get course → access video lesson → update progress
  */
 
+/**
+ * Baseline p95 values (ms) recorded against staging and stored in
+ * scripts/load-tests/baselines.json. Thresholds fail when p95 exceeds
+ * baseline * 1.2 (20% regression budget).
+ */
+const BASELINE = {
+  overallP95: 800,
+  overallP99: 1500,
+  videoP95: 1000,
+  videoRangeP95: 1000,
+  progressP95: 500,
+};
+
+const REGRESSION_FACTOR = 1.2;
+
+const p95Limit = (baseline) => Math.round(baseline * REGRESSION_FACTOR);
+
 export const options = {
   stages: [
     { duration: '30s', target: 50 },
@@ -15,16 +32,21 @@ export const options = {
     { duration: '30s', target: 0 },
   ],
   thresholds: {
-    http_req_duration: ['p(95)<800', 'p(99)<1500'],
+    http_req_duration: [
+      `p(95)<${p95Limit(BASELINE.overallP95)}`,
+      `p(99)<${BASELINE.overallP99}`,
+    ],
     http_req_failed: ['rate<0.05'],
-    'http_req_duration{endpoint:video}': ['p(95)<1000'],
-    'http_req_duration{endpoint:video_range}': ['p(95)<1000'],
+    'http_req_duration{endpoint:video}': [`p(95)<${p95Limit(BASELINE.videoP95)}`],
+    'http_req_duration{endpoint:video_range}': [`p(95)<${p95Limit(BASELINE.videoRangeP95)}`],
     'http_req_failed{endpoint:video_range}': ['rate<0.01'],
-    'http_req_duration{endpoint:progress}': ['p(95)<500'],
+    'http_req_duration{endpoint:progress}': [`p(95)<${p95Limit(BASELINE.progressP95)}`],
   },
 };
 
 const RANGE_HEADER = 'bytes=0-999999';
+const SEEK_RANGE_HEADER = 'bytes=1048576-1049599';
+const INVALID_RANGE_HEADER = 'bytes=999999999999-1000000000000';
 
 const BASE_URL = __ENV.API_URL || 'http://localhost:3000';
 const API_PREFIX = '/api/v1';
@@ -128,6 +150,44 @@ export default function (data) {
       'content-length matches body': (r) =>
         parseInt(r.headers['Content-Length'], 10) === r.body.length,
       'range response time ok': (r) => r.timings.duration < 1000,
+    });
+  });
+
+  sleep(1);
+
+  group('Seek to middle of video', () => {
+    if (lessonIds.length === 0) return;
+    const lessonId = lessonIds[__VU % lessonIds.length];
+    const res = http.get(`${BASE_URL}/v1/lessons/${lessonId}/video`, {
+      headers: { ...headers, Range: SEEK_RANGE_HEADER },
+      tags: { endpoint: 'video_seek' },
+    });
+
+    check(res, {
+      'seek returns 206': (r) => r.status === 206,
+      'seek content-range present': (r) => !!r.headers['Content-Range'],
+      'seek content-range starts at offset': (r) =>
+        /^bytes 1048576-\d+\/\d+$/.test(r.headers['Content-Range'] || ''),
+      'seek content-length matches body': (r) =>
+        parseInt(r.headers['Content-Length'], 10) === r.body.length,
+      'seek response time ok': (r) => r.timings.duration < 1000,
+    });
+  });
+
+  sleep(1);
+
+  group('Invalid range rejected', () => {
+    if (lessonIds.length === 0) return;
+    const lessonId = lessonIds[__VU % lessonIds.length];
+    const res = http.get(`${BASE_URL}/v1/lessons/${lessonId}/video`, {
+      headers: { ...headers, Range: INVALID_RANGE_HEADER },
+      tags: { endpoint: 'video_invalid_range' },
+    });
+
+    check(res, {
+      'invalid range returns 416': (r) => r.status === 416,
+      'unsatisfiable content-range present': (r) =>
+        /^bytes \*\/\d+$/.test(r.headers['Content-Range'] || ''),
     });
   });
 

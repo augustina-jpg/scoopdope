@@ -403,10 +403,31 @@ export class CertificatesService {
     return cert;
   }
 
+  /**
+   * Persists the cached PDF object URL on the certificate row so subsequent
+   * downloads reuse the stored file instead of regenerating it.
+   */
+  async setCertificatePdfUrl(id: string, pdfUrl: string): Promise<void> {
+    await this.certificatesRepository.update({ id }, { pdfUrl });
+  }
+
   async getUserCertificates(userId: string): Promise<Certificate[]> {
     return this.certificatesRepository.find({
       where: { userId },
       relations: ['course'],
+      order: { issuedAt: 'DESC' },
+    });
+  }
+
+  /**
+   * Returns all certificates belonging to a user, including course and
+   * learning-path relations. Used by the GDPR data export to serialise the
+   * user's certificates into a JSON file.
+   */
+  async findByUser(userId: string): Promise<Certificate[]> {
+    return this.certificatesRepository.find({
+      where: { userId },
+      relations: ['course', 'learningPath'],
       order: { issuedAt: 'DESC' },
     });
   }
