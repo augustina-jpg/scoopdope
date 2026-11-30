@@ -216,7 +216,7 @@ jobs:
           echo "To rollback, redeploy the previous contract versions or update the registry manually."
 
       - name: Create issue for failed deployment
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.issues.create({

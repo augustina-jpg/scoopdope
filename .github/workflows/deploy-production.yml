@@ -74,7 +74,7 @@ jobs:
     steps:
       - name: Create deployment
         id: deployment
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const deployment = await github.rest.repos.createDeployment({
@@ -89,7 +89,7 @@ jobs:
             core.setOutput('deployment-id', deployment.data.id);
 
       - name: Deployment status - pending
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.repos.createDeploymentStatus({
@@ -159,7 +159,7 @@ jobs:
 
       - name: Deployment status - success
         if: success()
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.repos.createDeploymentStatus({
@@ -173,7 +173,7 @@ jobs:
 
       - name: Deployment status - failure
         if: failure()
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.repos.createDeploymentStatus({
@@ -207,7 +207,7 @@ jobs:
 
       - name: Get previous release tag
         id: previous-tag
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const releases = await github.rest.repos.listReleases({
@@ -235,7 +235,7 @@ jobs:
           #   --force-new-deployment
 
       - name: Notify rollback via release comment
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             await github.rest.repos.createRelease({});
