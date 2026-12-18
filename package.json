@@ -1,20 +1,37 @@
 {
-  "name": "handsoff",
-  "version": "0.1.0",
+  "name": "scoopdope",
+  "version": "1.0.0",
   "private": true,
+  "description": "scoopdope - Blockchain Education Platform on Stellar",
   "workspaces": [
     "packages/types",
     "apps/frontend",
     "apps/backend"
   ],
   "scripts": {
+    "dev:frontend": "npm run dev --workspace=apps/frontend",
+    "dev:backend": "npm run start:dev --workspace=apps/backend",
     "dev": "npm run dev --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "test:integration": "jest --config apps/backend/test/jest-integration.json --runInBand",
+    "test:integration": "bash scripts/test-integration.sh",
+    "test:load": "./scripts/load-test.sh",
+    "test:mutation": "stryker run",
+    "test:mutation:report": "stryker run --reporters html",
+    "type-check": "npm run type-check --workspace=apps/backend && npm run typecheck --workspace=packages/types",
+    "prepare": "husky install",
     "lint": "npm run lint --workspaces --if-present"
   },
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "devDependencies": {
+    "@commitlint/cli": "^18.0.0",
+    "@commitlint/config-conventional": "^18.0.0",
+    "@stryker-mutator/core": "^9.6.1",
+    "@stryker-mutator/jest-runner": "^9.6.1",
+    "@stryker-mutator/typescript-checker": "^9.6.1",
+    "husky": "^9.0.0",
     "typescript": "^5.4.0"
   },
   "dependencies": {

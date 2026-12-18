@@ -10,7 +10,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -23,6 +26,13 @@ jobs:
 
       - name: Run lint
         run: npm run lint --if-present
+
+      - name: Check frontend translations
+        run: |
+          npm run test:i18n --workspace=apps/frontend
+          npm run check:i18n --workspace=apps/frontend -- --base "$I18N_BASE_SHA"
+        env:
+          I18N_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
 
   test:
     name: Test
@@ -65,7 +75,7 @@ jobs:
           STELLAR_NETWORK: testnet
           STELLAR_HORIZON_URL: https://horizon-testnet.stellar.org
           STELLAR_SOROBAN_RPC_URL: https://soroban-testnet.stellar.org
-          STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+          STELLAR_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015'
           STELLAR_FUNDED_SECRET_KEY: ${{ secrets.STELLAR_TESTNET_FUNDED_SECRET_KEY }}
           STELLAR_FUNDED_PUBLIC_KEY: ${{ secrets.STELLAR_TESTNET_FUNDED_PUBLIC_KEY }}
 
@@ -86,9 +96,46 @@ jobs:
       - name: Run mutation tests
         run: npx stryker run
 
+  certificate-fonts:
+    name: Certificate Font Embedding
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v4
         with:
-          name: stryker-report
-          path: reports/mutation
-          if-no-files-found: ignore
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install poppler-utils (pdffonts)
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+
+      - name: Generate sample certificate
+        run: npm run certificates:sample --if-present
+
+      - name: Validate font embedding with pdffonts
+        run: |
+          SAMPLE="apps/backend/src/certificates/sample-certificate.pdf"
+          if [ ! -f "$SAMPLE" ]; then
+            echo "Sample certificate not found at $SAMPLE"
+            exit 1
+          fi
+          echo "pdffonts output for $SAMPLE:"
+          pdffonts "$SAMPLE" | tee /tmp/pdffonts.txt
+          FONT_ROWS=$(tail -n +3 /tmp/pdffonts.txt | sed '/^\s*$/d')
+          if [ -z "$FONT_ROWS" ]; then
+            echo "No fonts found in generated certificate"
+            exit 1
+          fi
+          NOT_EMBEDDED=$(echo "$FONT_ROWS" | awk '{ if ($(NF-4) != "yes") print }')
+          if [ -n "$NOT_EMBEDDED" ]; then
+            echo "Found fonts that are not embedded:"
+            echo "$NOT_EMBEDDED"
+            exit 1
+          fi
+          echo "All fonts are embedded."
