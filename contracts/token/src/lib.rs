@@ -27,6 +27,10 @@ pub enum DataKey {
     VestingScheduleCount(Address), // count of schedules per beneficiary
     VestingAnalytics,
     Paused,
+    #[cfg(test)]
+    TrackedBalance(u32),
+    #[cfg(test)]
+    TrackedBalanceCount,
 }
 
 // =============================================================================
@@ -214,6 +218,9 @@ impl TokenContract {
 
         env.events()
             .publish((MINT, symbol_short!("to"), to), amount);
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     // -------------------------------------------------------------------------
@@ -250,6 +257,9 @@ impl TokenContract {
 
         env.events()
             .publish((BURN, symbol_short!("from"), from), amount);
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     pub fn burn_from(env: Env, spender: Address, from: Address, amount: i128) {
@@ -291,6 +301,9 @@ impl TokenContract {
 
         env.events()
             .publish((BURN, symbol_short!("from"), from), amount);
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     // -------------------------------------------------------------------------
@@ -315,6 +328,9 @@ impl TokenContract {
             (TRANSFER, symbol_short!("from"), from.clone()),
             (to, amount),
         );
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     // -------------------------------------------------------------------------
@@ -362,6 +378,9 @@ impl TokenContract {
 
         env.events()
             .publish((TRANSFER, symbol_short!("from"), from), (to, amount));
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     // -------------------------------------------------------------------------
@@ -426,6 +445,9 @@ impl TokenContract {
 
         env.events()
             .publish((MINT, symbol_short!("to"), beneficiary), claimable);
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     pub fn get_vesting(env: Env, beneficiary: Address) -> Option<VestingSchedule> {
@@ -524,6 +546,9 @@ impl TokenContract {
 
         env.events()
             .publish((MINT, symbol_short!("to"), beneficiary), claimable);
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     pub fn get_vesting_v2(env: Env, beneficiary: Address, schedule_id: u32) -> Option<VestingScheduleV2> {
@@ -607,6 +632,8 @@ impl TokenContract {
             Self::add_balance(&env, &recipient, amount);
             Self::add_supply(&env, amount);
         }
+        #[cfg(test)]
+        Self::assert_invariants(&env);
         claimed
     }
 
@@ -640,6 +667,11 @@ impl TokenContract {
 
         env.events()
             .publish((MINT, symbol_short!("to"), recipient), amount);
+
+        release_lock(&env);
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     // -------------------------------------------------------------------------
@@ -675,12 +707,63 @@ impl TokenContract {
     // Internal helpers
     // -------------------------------------------------------------------------
 
+    /// Test-only invariant check: total supply must equal the sum of all
+    /// tracked balances. Compiled out entirely in production builds.
+    #[cfg(test)]
+    fn assert_invariants(env: &Env) {
+        let supply = get_total_supply(env);
+        let mut sum: i128 = 0;
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrackedBalanceCount)
+            .unwrap_or(0);
+        for i in 0..count {
+            let addr: Address = env
+                .storage()
+                .instance()
+                .get(&DataKey::TrackedBalance(i))
+                .unwrap();
+            sum = sum
+                .checked_add(Self::balance(env.clone(), addr))
+                .expect("arithmetic overflow");
+        }
+        assert_eq!(sum, supply, "invariant violated: total supply != sum of balances");
+    }
+
+    #[cfg(test)]
+    fn track_balance_address(env: &Env, addr: &Address) {
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TrackedBalanceCount)
+            .unwrap_or(0);
+        for i in 0..count {
+            let existing: Address = env
+                .storage()
+                .instance()
+                .get(&DataKey::TrackedBalance(i))
+                .unwrap();
+            if existing == *addr {
+                return;
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::TrackedBalance(count), addr);
+        env.storage()
+            .instance()
+            .set(&DataKey::TrackedBalanceCount, &(count + 1));
+    }
+
     fn add_balance(env: &Env, addr: &Address, amount: i128) {
         let current = Self::balance(env.clone(), addr.clone());
         let new_balance = current.checked_add(amount).expect("arithmetic overflow");
         env.storage()
             .persistent()
             .set(&DataKey::Balance(addr.clone()), &new_balance);
+        #[cfg(test)]
+        Self::track_balance_address(env, addr);
     }
 
     fn sub_balance(env: &Env, addr: &Address, amount: i128) {
@@ -689,6 +772,8 @@ impl TokenContract {
         env.storage()
             .persistent()
             .set(&DataKey::Balance(addr.clone()), &new_balance);
+        #[cfg(test)]
+        Self::track_balance_address(env, addr);
     }
 
     fn add_supply(env: &Env, amount: i128) {

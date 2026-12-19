@@ -1,6 +1,20 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, Request, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Request,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { RolesGuard } from '../auth/roles.guard';
+import { Role } from '../auth/roles.enum';
+import { Roles } from '../auth/roles.decorator';
 import { CreateReviewDto } from './dto/create-review.dto';
 import { ReviewQueryDto } from './dto/review-query.dto';
 import { ReviewsService } from './reviews.service';
@@ -90,5 +104,63 @@ export class ReviewsController {
   })
   findByCourse(@Param('id') courseId: string, @Query() query: ReviewQueryDto) {
     return this.reviewsService.findByCourse(courseId, query);
+  }
+
+  @Get('surveys/:id/results')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Get survey results (aggregated by default, raw anonymised responses for admins)',
+  })
+  @ApiQuery({
+    name: 'format',
+    required: false,
+    enum: ['aggregated', 'raw'],
+    description: 'Response format (default: aggregated). "raw" requires ADMIN role.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Aggregated survey statistics',
+    schema: {
+      example: [
+        {
+          questionId: 'q1',
+          answers: [{ option: 'Very satisfied', count: 12, percentage: 60 }],
+        },
+      ],
+    },
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Raw anonymised survey responses (admin only)',
+    schema: {
+      example: {
+        responses: [
+          {
+            anonymousId: 'a3f1c2...',
+            answers: [{ questionId: 'q1', option: 'Very satisfied' }],
+          },
+        ],
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Survey not found' })
+  getSurveyResults(
+    @Param('id') surveyId: string,
+    @Query('format') format: string | undefined,
+    @Request() req: { user?: { id: string; role?: Role } },
+  ) {
+    const resolvedFormat = format ?? 'aggregated';
+
+    if (resolvedFormat === 'raw') {
+      if (!req.user || req.user.role !== Role.ADMIN) {
+        throw new ForbiddenException('Raw survey responses require ADMIN role');
+      }
+      return this.reviewsService.getSurveyResultsRaw(surveyId);
+    }
+
+    return this.reviewsService.getSurveyResultsAggregated(surveyId);
   }
 }

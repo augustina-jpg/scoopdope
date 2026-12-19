@@ -119,6 +119,9 @@ impl CertificateContract {
         env.events()
             .publish((MINT, symbol_short!("to"), recipient), (id, course_id));
 
+        #[cfg(test)]
+        Self::assert_invariants(&env);
+
         id
     }
 
@@ -184,6 +187,9 @@ impl CertificateContract {
 
         env.events()
             .publish((REVOKE, symbol_short!("cert_id")), (cert_id, reason));
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     pub fn is_revoked(env: Env, cert_id: u64) -> bool {
@@ -219,6 +225,35 @@ impl CertificateContract {
 
     pub fn transfer(_env: Env, _from: Address, _to: Address, _id: u64) {
         panic!("soulbound");
+    }
+
+    // -------------------------------------------------------------------------
+    // Invariants (test-only)
+    // -------------------------------------------------------------------------
+
+    #[cfg(test)]
+    fn assert_invariants(env: &Env) {
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextId)
+            .unwrap_or(1);
+
+        let mut seen_ids = soroban_sdk::vec![env];
+        for id in 1..next_id {
+            if let Some(cert) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, CertificateRecord>(&DataKey::Certificate(id))
+            {
+                assert_eq!(cert.id, id, "Certificate id does not match storage key");
+                assert!(
+                    !seen_ids.contains(cert.id),
+                    "Duplicate certificate id detected"
+                );
+                seen_ids.push_back(cert.id);
+            }
+        }
     }
 }
 
@@ -405,5 +440,31 @@ mod tests {
         let id = client.mint_certificate(&admin, &owner, &course, &url);
         client.revoke_certificate(&admin, &id, &reason);
         client.revoke_certificate(&admin, &id, &reason);
+    }
+
+    #[test]
+    #[should_panic(expected = "Certificate id does not match storage key")]
+    fn test_assert_invariants_detects_duplicate_id() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+
+        // Inject a record whose id duplicates the existing certificate id.
+        let duplicate = CertificateRecord {
+            id,
+            owner: owner.clone(),
+            course_id: course.clone(),
+            metadata_url: url.clone(),
+            issued_at: env.ledger().timestamp(),
+        };
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Certificate(id + 1), &duplicate);
+            CertificateContract::assert_invariants(&env);
+        });
     }
 }

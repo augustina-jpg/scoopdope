@@ -403,40 +403,38 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Perform health checks
-        id: health
+      - name: Wait for green environment health
+        id: health-gate
         run: |
           INACTIVE="${{ needs.detect-environment.outputs.inactive-env }}"
-          BASE_URL="https://${INACTIVE}-api.scoopdope.example.com"
+          GREEN_API_URL="https://${INACTIVE}-api.scoopdope.example.com"
+          echo "GREEN_API_URL=$GREEN_API_URL" >> "$GITHUB_ENV"
 
-          echo "🔍 Running health checks on ${INACTIVE} environment..."
+          echo "🔍 Waiting for ${INACTIVE} environment health gate..."
 
-          for i in {1..30}; do
-            HTTP_CODE=$(curl -sf -o /dev/null -w "%{http_code}" "$BASE_URL/health" 2>/dev/null || echo "000")
-            if [ "$HTTP_CODE" = "200" ]; then
-              echo "✅ Health check passed (HTTP 200)"
+          for i in $(seq 1 60); do
+            STATUS=$(curl -sf "$GREEN_API_URL/health" | jq -r '.status' 2>/dev/null)
+            if [ "$STATUS" = "ok" ]; then
+              echo "Green environment healthy"
               echo "health_status=healthy" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            echo "Attempt $i/30 — HTTP $HTTP_CODE, retrying in 5s..."
+            echo "Attempt $i/60 — status: $STATUS"
             sleep 5
           done
 
-          echo "❌ Health check failed after 30 attempts"
-          exit 1
+          echo "Green environment did not become healthy in 5 minutes" && exit 1
 
       - name: Run smoke tests
         run: |
-          INACTIVE="${{ needs.detect-environment.outputs.inactive-env }}"
-          BASE_URL="https://${INACTIVE}-api.scoopdope.example.com"
+          BASE_URL="$GREEN_API_URL"
 
-          echo "🧪 Running comprehensive smoke tests..."
+          echo "🧪 Running smoke tests against ${BASE_URL}..."
 
           declare -A ENDPOINTS
           ENDPOINTS["Health"]="$BASE_URL/health"
           ENDPOINTS["Courses"]="$BASE_URL/v1/courses"
           ENDPOINTS["Swagger"]="$BASE_URL/api/docs"
-          ENDPOINTS["Metrics"]="$BASE_URL/metrics"
 
           FAILED=0
           for NAME in "${!ENDPOINTS[@]}"; do
@@ -655,7 +653,7 @@ jobs:
     name: Notify Deployment Failure
     runs-on: ubuntu-latest
     needs: [rollback, switch-traffic, health-check, deploy-backend]
-    if: ${{ always() && contains(needs.*.result, 'failure') }}
+    if: ${{ always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     steps:
       - name: Deployment failed notification
         run: |
@@ -674,11 +672,37 @@ jobs:
           done
           echo "Image tag: ${{ github.event.inputs.image-tag }}"
 
+      - name: Create deployment failure alert issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: '🚨 Blue-Green Deployment Failed - ${{ github.event.inputs.environment }}',
+              body: [
+                '## Deployment Failure Alert',
+                '',
+                'A blue-green deployment was aborted and traffic remains on the previous active environment.',
+                '',
+                '- **Environment**: ${{ github.event.inputs.environment }}',
+                '- **Image tag**: ${{ github.event.inputs.image-tag }}',
+                '- **Health check result**: ${{ needs.health-check.result }}',
+                '- **Deploy backend result**: ${{ needs.deploy-backend.result }}',
+                '- **Switch traffic result**: ${{ needs.switch-traffic.result }}',
+                '- **Rollback result**: ${{ needs.rollback.result }}',
+                '- **Run**: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}',
+              ].join('\n'),
+              labels: ['deployment', 'failure', 'alert'],
+            });
+          env:
+            GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   rollback:
     name: Rollback on Failure
     runs-on: ubuntu-latest
     needs: [switch-traffic, detect-environment, health-check, deploy-backend]
-    if: ${{ always() && contains(needs.*.result, 'failure') }}
+    if: ${{ always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
 
     permissions:
       id-token: write

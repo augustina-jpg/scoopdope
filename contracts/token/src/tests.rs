@@ -3,11 +3,38 @@ use soroban_sdk::{testutils::Address as _, Address, Env};
 
 use crate::{TokenContract, TokenContractClient};
 
+/// Test-only helper: sum every balance entry stored in the contract and assert
+/// that it matches `total_supply`. Mirrors the `assert_invariants` helper that
+/// state-changing entrypoints call in test builds.
+fn assert_supply_matches_balances(env: &Env, client: &TokenContractClient) {
+    use crate::DataKey;
+    use soroban_sdk::TryFromVal;
+
+    let mut sum: i128 = 0;
+    let entries = env.as_contract(&client.address, || {
+        env.storage().persistent().iter().collect::<Vec<_>>()
+    });
+    for (key, value) in entries {
+        if let Ok(DataKey::Balance(addr)) = DataKey::try_from_val(env, &key) {
+            let _ = addr;
+            let bal: i128 = i128::try_from_val(env, &value).unwrap_or(0);
+            sum += bal;
+        }
+    }
+    assert_eq!(
+        sum,
+        client.total_supply(),
+        "invariant violated: total_supply != sum of balances"
+    );
+}
+
 #[cfg(test)]
 mod fuzz_tests {
     use proptest::prelude::*;
     use soroban_sdk::{testutils::Address as _, Address, Env};
     use crate::{TokenContract, TokenContractClient};
+    use super::assert_supply_matches_balances;
+=======
 
     fn setup() -> (Env, Address, TokenContractClient<'static>) {
         let env = Env::default();
@@ -28,6 +55,7 @@ mod fuzz_tests {
             client.mint_reward(&admin, &user, &amount);
             prop_assert_eq!(client.balance(&user), amount);
             prop_assert_eq!(client.total_supply(), amount);
+            assert_supply_matches_balances(&env, &client);
         }
 
         #[test]
@@ -57,6 +85,7 @@ mod fuzz_tests {
                 let from_balance = client.balance(&from);
                 prop_assert!(from_balance >= 0);
                 prop_assert_eq!(from_balance, mint_amount - transfer_amount);
+                assert_supply_matches_balances(&env, &client);
             }
         }
     }
@@ -79,6 +108,7 @@ fn test_mint_and_balance() {
     client.mint_reward(&admin, &user, &500);
     assert_eq!(client.balance(&user), 500);
     assert_eq!(client.total_supply(), 500);
+    assert_supply_matches_balances(&env, &client);
 }
 
 #[test]
@@ -89,6 +119,7 @@ fn test_burn_reduces_balance_and_supply() {
     client.burn(&user, &100);
     assert_eq!(client.balance(&user), 200);
     assert_eq!(client.total_supply(), 200);
+    assert_supply_matches_balances(&env, &client);
 }
 
 #[test]
@@ -111,6 +142,7 @@ fn test_burn_from_with_allowance() {
     assert_eq!(client.balance(&owner), 100);
     assert_eq!(client.allowance(&owner, &spender), 50);
     assert_eq!(client.total_supply(), 100);
+    assert_supply_matches_balances(&env, &client);
 }
 
 #[test]
@@ -135,4 +167,33 @@ fn test_reentrancy_guard_on_mint() {
         env.storage().instance().set(&DataKey::Locked, &true);
     });
     client.mint_reward(&admin, &user, &100);
+}
+
+#[test]
+fn test_transfer_preserves_supply_invariant() {
+    let (env, admin, client) = setup();
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.mint_reward(&admin, &from, &1_000);
+    client.transfer(&from, &to, &400);
+    assert_eq!(client.balance(&from), 600);
+    assert_eq!(client.balance(&to), 400);
+    assert_eq!(client.total_supply(), 1_000);
+    assert_supply_matches_balances(&env, &client);
+}
+
+#[test]
+#[should_panic(expected = "invariant violated")]
+fn test_invariant_helper_panics_on_supply_divergence() {
+    let (env, admin, client) = setup();
+    let user = Address::generate(&env);
+    client.mint_reward(&admin, &user, &500);
+
+    // Corrupt total_supply directly so it no longer matches the balance sum.
+    use crate::DataKey;
+    env.as_contract(&client.address, || {
+        env.storage().instance().set(&DataKey::TotalSupply, &999i128);
+    });
+
+    assert_supply_matches_balances(&env, &client);
 }

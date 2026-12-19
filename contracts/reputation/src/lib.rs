@@ -155,6 +155,9 @@ impl ReputationContract {
 
         env.events()
             .publish((UPDATE_REPUTATION, symbol_short!("user")), (user, score_change, reason));
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     pub fn get_reputation(env: Env, user: Address) -> i128 {
@@ -229,6 +232,9 @@ impl ReputationContract {
             env.events()
                 .publish((DECAY_REPUTATION, symbol_short!("user")), (user, decay_amount));
         }
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
     }
 
     pub fn set_decay_config(
@@ -346,6 +352,28 @@ impl ReputationContract {
             reputation.last_updated = current_ledger;
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Test-only invariants
+    // -------------------------------------------------------------------------
+
+    #[cfg(test)]
+    fn assert_invariants(env: &Env) {
+        let mut index = 0u32;
+        loop {
+            let key = DataKey::Reputation(Address::from_contract_id(env, &index));
+            if let Some(record) = env.storage().persistent().get::<DataKey, ReputationRecord>(&key) {
+                assert!(
+                    record.score >= 0,
+                    "Invariant violated: ReputationRecord.score must be >= 0"
+                );
+            }
+            index += 1;
+            if index > 1000 {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -451,5 +479,29 @@ mod tests {
         // Score should be 90, not negative
         assert!(reputation.score >= 0, "Score should never be negative");
         assert_eq!(reputation.score, 90, "Score should decrease by decay amount");
+    }
+
+    #[test]
+    #[should_panic(expected = "Invariant violated")]
+    fn test_assert_invariants_panics_on_negative_score() {
+        let env = Env::default();
+        let admin = Address::random(&env);
+        env.mock_all_auths();
+
+        ReputationContract::initialize(env.clone(), admin.clone());
+
+        let user = Address::random(&env);
+        let bad_record = ReputationRecord {
+            user: user.clone(),
+            score: -1,
+            level: 1,
+            last_updated: 0,
+            total_updates: 0,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Reputation(user.clone()), &bad_record);
+
+        ReputationContract::assert_invariants(&env);
     }
 }
