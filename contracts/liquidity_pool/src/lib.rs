@@ -1,6 +1,14 @@
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env};
+use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env, Vec};
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DataKey {
+    CallerWhitelist,
+    Admin,
+    Governance,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -25,10 +33,18 @@ pub struct LiquidityPool;
 
 #[contractimpl]
 impl LiquidityPool {
-    pub fn initialize(env: Env, token_a: Address, token_b: Address) {
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        governance: Address,
+        token_a: Address,
+        token_b: Address,
+        caller_whitelist: Vec<Address>,
+    ) {
         if env.storage().instance().has(&"pool") {
             panic!("already initialized");
         }
+        admin.require_auth();
         let state = PoolState {
             token_a,
             token_b,
@@ -37,6 +53,41 @@ impl LiquidityPool {
             total_shares: 0,
         };
         env.storage().instance().set(&"pool", &state);
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Governance, &governance);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &caller_whitelist);
+    }
+
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default()
+    }
+
+    /// Updates the caller whitelist. Only the governance contract may call this.
+    pub fn set_caller_whitelist(env: Env, caller: Address, whitelist: Vec<Address>) {
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("not initialized");
+        assert!(caller == governance, "Caller not authorised");
+        caller.require_auth();
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &whitelist);
+    }
+
+    fn require_whitelisted_caller(env: &Env, caller: &Address) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(allowed_callers.contains(caller), "Caller not authorised");
     }
 
     pub fn get_pool(env: Env) -> PoolState {
@@ -60,10 +111,13 @@ impl LiquidityPool {
 
     pub fn add_liquidity(
         env: Env,
+        caller: Address,
         provider: Address,
         amount_a: i128,
         amount_b: i128,
     ) -> i128 {
+        Self::require_whitelisted_caller(&env, &caller);
+        caller.require_auth();
         provider.require_auth();
         if amount_a <= 0 || amount_b <= 0 {
             panic!("amounts must be positive");
@@ -114,7 +168,14 @@ impl LiquidityPool {
         shares
     }
 
-    pub fn remove_liquidity(env: Env, provider: Address, shares: i128) -> (i128, i128) {
+    pub fn remove_liquidity(
+        env: Env,
+        caller: Address,
+        provider: Address,
+        shares: i128,
+    ) -> (i128, i128) {
+        Self::require_whitelisted_caller(&env, &caller);
+        caller.require_auth();
         provider.require_auth();
         if shares <= 0 {
             panic!("shares must be positive");
@@ -154,7 +215,15 @@ impl LiquidityPool {
         (amount_a, amount_b)
     }
 
-    pub fn swap(env: Env, trader: Address, amount_in: i128, a_to_b: bool) -> i128 {
+    pub fn swap(
+        env: Env,
+        caller: Address,
+        trader: Address,
+        amount_in: i128,
+        a_to_b: bool,
+    ) -> i128 {
+        Self::require_whitelisted_caller(&env, &caller);
+        caller.require_auth();
         trader.require_auth();
         if amount_in <= 0 {
             panic!("amount must be positive");

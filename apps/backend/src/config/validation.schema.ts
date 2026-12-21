@@ -21,7 +21,15 @@ export const validationSchema = Joi.object({
   DB_POOL_CONNECTION_TIMEOUT_MS: Joi.number().integer().min(100).default(2000),
 
   // JWT
-  JWT_SECRET: Joi.string().min(32).required(),
+  JWT_SECRET: Joi.string()
+    .min(32)
+    .required()
+    .invalid('changeme')
+    .messages({
+      'any.required': 'JWT_SECRET is required. Run: openssl rand -hex 32',
+      'string.min': 'JWT_SECRET must be at least 32 characters. Run: openssl rand -hex 32',
+      'any.invalid': 'JWT_SECRET must not be a default value. Run: openssl rand -hex 32',
+    }),
 
   // Redis
   REDIS_URL: Joi.string().uri().optional(),

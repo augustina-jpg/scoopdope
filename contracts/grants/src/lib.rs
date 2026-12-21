@@ -20,6 +20,9 @@ pub enum DataKey {
     GrantReporting(u64),                 // id → Vec<ReportRecord>
     NextGrantId,                         // u64 counter
     ApplicantGrants(Address),            // address → Vec<u64>
+    CallerWhitelist,                     // Vec<Address> of authorised cross-contract callers
+    Governance,                          // Address of the governance contract
+    PendingWhitelistUpdate,              // Vec<Address> proposed by governance
 }
 
 // =============================================================================
@@ -102,6 +105,79 @@ impl GrantsContract {
 
     pub fn get_admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-contract caller whitelist
+    // -------------------------------------------------------------------------
+
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| vec![&env])
+    }
+
+    /// Propose a new caller whitelist. Only the governance contract may call this.
+    pub fn propose_whitelist_update(env: Env, governance: Address, new_whitelist: Vec<Address>) {
+        governance.require_auth();
+        let stored_governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not set");
+        assert!(
+            governance == stored_governance,
+            "Only governance can update whitelist"
+        );
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingWhitelistUpdate, &new_whitelist);
+        env.events().publish(
+            (symbol_short!("grants"), symbol_short!("wlprop")),
+            new_whitelist.len(),
+        );
+    }
+
+    /// Apply a previously proposed whitelist update. Only governance may call this.
+    pub fn apply_whitelist_update(env: Env, governance: Address) {
+        governance.require_auth();
+        let stored_governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not set");
+        assert!(
+            governance == stored_governance,
+            "Only governance can update whitelist"
+        );
+        let pending: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingWhitelistUpdate)
+            .expect("No pending whitelist update");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &pending);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingWhitelistUpdate);
+        env.events().publish(
+            (symbol_short!("grants"), symbol_short!("wlupd")),
+            pending.len(),
+        );
+    }
+
+    fn require_whitelisted_caller(env: &Env, caller: &Address) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| vec![env]);
+        assert!(
+            allowed_callers.contains(caller),
+            "Caller not authorised"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -269,6 +345,7 @@ impl GrantsContract {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         assert!(admin == stored_admin, "Only admin can release funds");
+        Self::require_whitelisted_caller(&env, &admin);
 
         let mut grant: GrantRecord = env
             .storage()
@@ -356,6 +433,7 @@ impl GrantsContract {
         content: String,
     ) {
         applicant.require_auth();
+        Self::require_whitelisted_caller(&env, &applicant);
 
         let mut grant: GrantRecord = env
             .storage()
@@ -577,6 +655,85 @@ mod tests {
         let admin = Address::generate(&env);
         client.initialize(&admin, &token_id);
         (env, client, admin, token_id)
+    }
+
+    fn setup_with_whitelist() -> (Env, GrantsContractClient<'static>, Address, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, GrantsContract);
+        let token_id = env.register_contract(None, MockTokenContract);
+        let client = GrantsContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        client.initialize(&admin, &token_id);
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::Governance, &governance);
+            env.storage().instance().set(
+                &DataKey::CallerWhitelist,
+                &vec![&env, admin.clone()],
+            );
+        });
+        (env, client, admin, token_id, governance)
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_release_milestone_funds_rejects_unauthorized_caller() {
+        let (env, client, admin, _token_id, _governance) = setup_with_whitelist();
+        let applicant = Address::generate(&env);
+        let title = String::from_str(&env, "Test");
+        let desc = String::from_str(&env, "Test");
+
+        let grant_id = client.apply_for_grant(&applicant, &title, &desc, &1000, &1);
+        client.approve_grant(&admin, &grant_id);
+        let milestone_desc = String::from_str(&env, "Phase 1");
+        client.set_milestone(&admin, &grant_id, &0, &milestone_desc, &1000);
+
+        // An attacker-controlled address not on the whitelist attempts to release funds.
+        let attacker = Address::generate(&env);
+        client.release_milestone_funds(&attacker, &grant_id, &0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_submit_report_rejects_unauthorized_caller() {
+        let (env, client, admin, _token_id, _governance) = setup_with_whitelist();
+        let applicant = Address::generate(&env);
+        let title = String::from_str(&env, "Test");
+        let desc = String::from_str(&env, "Test");
+
+        let grant_id = client.apply_for_grant(&applicant, &title, &desc, &1000, &1);
+        client.approve_grant(&admin, &grant_id);
+        let milestone_desc = String::from_str(&env, "Phase 1");
+        client.set_milestone(&admin, &grant_id, &0, &milestone_desc, &1000);
+
+        let report = String::from_str(&env, "Milestone completed");
+        client.submit_report(&applicant, &grant_id, &0, &report);
+    }
+
+    #[test]
+    fn test_whitelist_update_requires_governance() {
+        let (env, client, _admin, _token_id, governance) = setup_with_whitelist();
+        let new_caller = Address::generate(&env);
+        let new_whitelist = vec![&env, new_caller.clone()];
+
+        client.propose_whitelist_update(&governance, &new_whitelist);
+        client.apply_whitelist_update(&governance);
+
+        let whitelist = client.get_caller_whitelist();
+        assert_eq!(whitelist.len(), 1);
+        assert_eq!(whitelist.get(0).unwrap(), new_caller);
+    }
+
+    #[test]
+    #[should_panic(expected = "Only governance can update whitelist")]
+    fn test_whitelist_update_rejects_non_governance() {
+        let (env, client, _admin, _token_id, _governance) = setup_with_whitelist();
+        let attacker = Address::generate(&env);
+        let new_whitelist = vec![&env, attacker.clone()];
+        client.propose_whitelist_update(&attacker, &new_whitelist);
     }
 
     #[test]

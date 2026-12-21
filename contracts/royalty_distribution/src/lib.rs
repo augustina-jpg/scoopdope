@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
+    contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec,
 };
 
 /// Storage-backed reentrancy lock shared by payout entry points.
@@ -46,6 +46,9 @@ pub enum DataKey {
     RoyaltyBalance(Address),
     PaymentRecord(u64),
     ReentrancyLock,
+    CallerWhitelist,
+    Governance,
+    PendingWhitelistUpdate,
 }
 
 #[contracttype]
@@ -68,6 +71,7 @@ pub struct RoyaltyPayment {
 const DISTRIBUTE: Symbol = symbol_short!("dist");
 const WITHDRAW: Symbol = symbol_short!("wdraw");
 const SPLIT_SET: Symbol = symbol_short!("split");
+const WL_UPDATED: Symbol = symbol_short!("wlupd");
 
 #[contract]
 pub struct RoyaltyDistributionContract;
@@ -81,6 +85,105 @@ impl RoyaltyDistributionContract {
         );
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        // Initialize an empty caller whitelist; cross-contract callers must be
+        // explicitly authorised by the admin (or via governance).
+        let empty: Vec<Address> = Vec::new(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &empty);
+    }
+
+    /// Set the governance contract address. Only the admin may do this.
+    pub fn set_governance(env: Env, admin: Address, governance: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set governance");
+        env.storage().instance().set(&DataKey::Governance, &governance);
+    }
+
+    /// Add an authorised cross-contract caller to the whitelist.
+    ///
+    /// Only the admin may call this directly. Once a governance contract is
+    /// configured, whitelist updates must be routed through governance via
+    /// `apply_whitelist_update`.
+    pub fn add_authorized_caller(env: Env, admin: Address, caller: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can update whitelist");
+
+        // If governance is configured, direct admin updates are disallowed;
+        // updates must go through governance.
+        if env.storage().instance().has(&DataKey::Governance) {
+            panic!("Whitelist update requires governance");
+        }
+
+        let mut allowed: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| Vec::new(&env));
+        if !allowed.contains(&caller) {
+            allowed.push_back(caller);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed);
+
+        env.events().publish((WL_UPDATED, symbol_short!("add")), ());
+    }
+
+    /// Remove an authorised cross-contract caller from the whitelist.
+    pub fn remove_authorized_caller(env: Env, admin: Address, caller: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can update whitelist");
+
+        if env.storage().instance().has(&DataKey::Governance) {
+            panic!("Whitelist update requires governance");
+        }
+
+        let allowed: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut updated: Vec<Address> = Vec::new(&env);
+        for a in allowed.iter() {
+            if a != caller {
+                updated.push_back(a);
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &updated);
+
+        env.events().publish((WL_UPDATED, symbol_short!("rem")), ());
+    }
+
+    /// Apply a whitelist update that was approved by governance.
+    ///
+    /// The caller must be the configured governance contract.
+    pub fn apply_whitelist_update(env: Env, caller: Address, new_whitelist: Vec<Address>) {
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not configured");
+        assert!(caller == governance, "Caller not authorised");
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &new_whitelist);
+
+        env.events().publish((WL_UPDATED, symbol_short!("gov")), ());
+    }
+
+    /// Return the current caller whitelist.
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     pub fn set_royalty_split(
@@ -224,6 +327,98 @@ impl RoyaltyDistributionContract {
         guard.release(&env);
     }
 
+    /// Cross-contract entry point: distribute royalties on behalf of an
+    /// authorised contract (e.g. the course marketplace). The caller must be
+    /// present in the caller whitelist.
+    pub fn distribute_royalties_from_contract(
+        env: Env,
+        caller: Address,
+        course_id: u64,
+        total_amount: i128,
+    ) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(allowed_callers.contains(&caller), "Caller not authorised");
+
+        let guard = ReentrancyGuard::acquire(&env, DataKey::ReentrancyLock);
+
+        assert!(total_amount > 0, "Amount must be positive");
+
+        let split: RoyaltySplit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RoyaltySplit(course_id))
+            .expect("Royalty split not configured");
+
+        let creator_amount = (total_amount * split.creator_percentage as i128) / 100;
+        let contributor_amount = (total_amount * split.contributor_percentage as i128) / 100;
+        let platform_amount = (total_amount * split.platform_percentage as i128) / 100;
+
+        let creator: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RoyaltyRecipient(course_id, 0))
+            .expect("Creator not set");
+
+        let mut creator_balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RoyaltyBalance(creator.clone()))
+            .unwrap_or(0);
+        creator_balance += creator_amount;
+        env.storage()
+            .persistent()
+            .set(&DataKey::RoyaltyBalance(creator), &creator_balance);
+
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RecipientCount(course_id))
+            .unwrap_or(0);
+
+        if count > 1 {
+            let contributor: Address = env
+                .storage()
+                .persistent()
+                .get(&DataKey::RoyaltyRecipient(course_id, 1))
+                .expect("Contributor not set");
+
+            let mut contrib_balance: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::RoyaltyBalance(contributor.clone()))
+                .unwrap_or(0);
+            contrib_balance += contributor_amount;
+            env.storage()
+                .persistent()
+                .set(&DataKey::RoyaltyBalance(contributor), &contrib_balance);
+        }
+
+        let platform: Address = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RoyaltyRecipient(course_id, count.saturating_sub(1)))
+            .expect("Platform not set");
+
+        let mut platform_balance: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RoyaltyBalance(platform.clone()))
+            .unwrap_or(0);
+        platform_balance += platform_amount;
+        env.storage()
+            .persistent()
+            .set(&DataKey::RoyaltyBalance(platform), &platform_balance);
+
+        env.events()
+            .publish((DISTRIBUTE, symbol_short!("crs")), (course_id, total_amount));
+
+        guard.release(&env);
+    }
+
     pub fn withdraw_royalties(env: Env, recipient: Address) -> i128 {
         recipient.require_auth();
 
@@ -261,4 +456,3 @@ impl RoyaltyDistributionContract {
 
 #[cfg(test)]
 mod test;
-

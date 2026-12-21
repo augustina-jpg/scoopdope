@@ -15,6 +15,8 @@ pub enum DataKey {
     NextId,                              // u64 counter
     Revocation(u64),                     // id → RevocationRecord
     Revoked(u64),                        // id → bool revocation flag
+    CallerWhitelist,                     // Vec<Address> of authorised cross-contract callers
+    Governance,                          // Address of the governance contract
 }
 
 // =============================================================================
@@ -59,18 +61,60 @@ impl CertificateContract {
     // Admin
     // -------------------------------------------------------------------------
 
-    pub fn initialize(env: Env, admin: Address) {
+    pub fn initialize(env: Env, admin: Address, governance: Address, allowed_callers: soroban_sdk::Vec<Address>) {
         assert!(
             !env.storage().instance().has(&DataKey::Admin),
             "Already initialized"
         );
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Governance, &governance);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed_callers);
         env.storage().instance().set(&DataKey::NextId, &1_u64);
     }
 
     pub fn get_admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    pub fn get_caller_whitelist(env: Env) -> soroban_sdk::Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| soroban_sdk::vec![&env])
+    }
+
+    /// Update the cross-contract caller whitelist. Only the governance contract
+    /// may call this function.
+    pub fn set_caller_whitelist(
+        env: Env,
+        caller: Address,
+        allowed_callers: soroban_sdk::Vec<Address>,
+    ) {
+        caller.require_auth();
+        let governance: Address = env.storage().instance().get(&DataKey::Governance).unwrap();
+        assert!(caller == governance, "Only governance can update whitelist");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed_callers);
+    }
+
+    /// Cross-contract entry point used by the scholarship contract to verify
+    /// certificate eligibility. Only whitelisted callers are permitted.
+    pub fn verify_eligibility(env: Env, caller: Address, cert_id: u64) -> bool {
+        caller.require_auth();
+        let allowed_callers: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| soroban_sdk::vec![&env]);
+        assert!(
+            allowed_callers.contains(&caller),
+            "Caller not authorised"
+        );
+        Self::is_valid(env, cert_id)
     }
 
     // -------------------------------------------------------------------------
@@ -273,7 +317,9 @@ mod tests {
         let id = env.register_contract(None, CertificateContract);
         let client = CertificateContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let governance = Address::generate(&env);
+        let allowed_callers = soroban_sdk::vec![&env, governance.clone()];
+        client.initialize(&admin, &governance, &allowed_callers);
         (env, client, admin)
     }
 
@@ -286,8 +332,58 @@ mod tests {
     #[test]
     #[should_panic(expected = "Already initialized")]
     fn test_double_initialize_panics() {
-        let (_, client, admin) = setup();
-        client.initialize(&admin);
+        let (env, client, admin) = setup();
+        let governance = Address::generate(&env);
+        let allowed_callers = soroban_sdk::vec![&env];
+        client.initialize(&admin, &governance, &allowed_callers);
+    }
+
+    #[test]
+    fn test_verify_eligibility_allows_whitelisted_caller() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+
+        let governance = client.get_caller_whitelist().get(0).unwrap();
+        assert!(client.verify_eligibility(&governance, &id));
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_verify_eligibility_rejects_unauthorized_caller() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+
+        let attacker = Address::generate(&env);
+        client.verify_eligibility(&attacker, &id);
+    }
+
+    #[test]
+    fn test_set_caller_whitelist_by_governance() {
+        let (env, client, _) = setup();
+        let governance = client.get_caller_whitelist().get(0).unwrap();
+        let new_caller = Address::generate(&env);
+        let updated = soroban_sdk::vec![&env, governance.clone(), new_caller.clone()];
+
+        client.set_caller_whitelist(&governance, &updated);
+        let stored = client.get_caller_whitelist();
+        assert_eq!(stored.len(), 2);
+        assert!(stored.contains(&new_caller));
+    }
+
+    #[test]
+    #[should_panic(expected = "Only governance can update whitelist")]
+    fn test_set_caller_whitelist_requires_governance() {
+        let (env, client, admin) = setup();
+        let attacker = Address::generate(&env);
+        let updated = soroban_sdk::vec![&env, attacker.clone()];
+
+        client.set_caller_whitelist(&admin, &updated);
     }
 
     #[test]
@@ -466,5 +562,21 @@ mod tests {
                 .set(&DataKey::Certificate(id + 1), &duplicate);
             CertificateContract::assert_invariants(&env);
         });
+    }
+
+    #[test]
+    fn test_verify_eligibility_snapshot_revoked_certificate() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+        let reason = String::from_str(&env, "Revoked");
+
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+        let governance = client.get_caller_whitelist().get(0).unwrap();
+        assert!(client.verify_eligibility(&governance, &id));
+
+        client.revoke_certificate(&admin, &id, &reason);
+        assert!(!client.verify_eligibility(&governance, &id));
     }
 }

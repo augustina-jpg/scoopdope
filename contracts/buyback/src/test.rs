@@ -364,3 +364,109 @@ fn test_no_buyback_cancelled_event_for_unknown_schedule() {
 
     assert!(last_event_payload(&env, &contract_id, "buyback_cancelled").is_none());
 }
+
+#[test]
+fn test_burn_rate_bps_defaults_to_zero() {
+    let (_env, client, _admin) = setup();
+    assert_eq!(client.get_burn_rate_bps(), 0);
+}
+
+#[test]
+fn test_burn_rate_bps_is_governance_configurable() {
+    let (_env, client, admin) = setup();
+
+    client.set_burn_rate_bps(&admin, &1000);
+    assert_eq!(client.get_burn_rate_bps(), 1000);
+
+    client.set_burn_rate_bps(&admin, &2500);
+    assert_eq!(client.get_burn_rate_bps(), 2500);
+}
+
+#[test]
+#[should_panic(expected = "Only admin can update burn rate")]
+fn test_burn_rate_bps_non_governance_panics() {
+    let (env, client, _admin) = setup();
+    client.set_burn_rate_bps(&Address::generate(&env), &1000);
+}
+
+#[test]
+#[should_panic(expected = "Burn rate must be between 0 and 10000 bps")]
+fn test_burn_rate_bps_above_max_panics() {
+    let (_env, client, admin) = setup();
+    client.set_burn_rate_bps(&admin, &10_001);
+}
+
+#[test]
+fn test_burn_on_buyback_reduces_total_supply() {
+    let (env, client, admin) = setup();
+    enable(&client, &admin);
+    client.set_burn_rate_bps(&admin, &1000);
+    client.add_to_reserve(&Address::generate(&env), &(2 * MIN_RESERVE));
+
+    let supply_before = client.get_total_supply();
+    let xlm = 1_000_000_000;
+    let bought = xlm * 1_000_000 / 2000;
+    let expected_burn = bought * 1000 / 10_000;
+
+    let burned = client.burn_on_buyback(&admin, &xlm);
+    assert_eq!(burned, expected_burn);
+    assert_eq!(client.get_total_supply(), supply_before - expected_burn);
+    assert_eq!(client.get_total_burned_all_time(), expected_burn);
+}
+
+#[test]
+fn test_burn_on_buyback_emits_tokens_burned_event() {
+    let (env, client, admin) = setup();
+    let contract_id = client.address.clone();
+    enable(&client, &admin);
+    client.set_burn_rate_bps(&admin, &1000);
+    client.add_to_reserve(&Address::generate(&env), &(2 * MIN_RESERVE));
+
+    let xlm = 1_000_000_000;
+    let bought = xlm * 1_000_000 / 2000;
+    let expected_burn = bought * 1000 / 10_000;
+
+    client.burn_on_buyback(&admin, &xlm);
+
+    let (topics, data) = last_event_payload(&env, &contract_id, "tokens_burned")
+        .expect("tokens_burned event not emitted");
+    assert_eq!(topics.len(), 2);
+    let reason: Symbol = topics.get(1).unwrap().try_into_val(&env).unwrap();
+    assert_eq!(reason, symbol_short!("buyback"));
+
+    let payload: TokensBurnedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(payload.amount, expected_burn);
+    assert_eq!(payload.reason, symbol_short!("buyback"));
+}
+
+#[test]
+fn test_burn_amount_matches_burn_rate_bps_of_revenue() {
+    let (env, client, admin) = setup();
+    enable(&client, &admin);
+    client.add_to_reserve(&Address::generate(&env), &(2 * MIN_RESERVE));
+
+    let xlm = 1_000_000_000;
+    let revenue_bst = xlm * 1_000_000 / 2000;
+
+    for rate in [0u32, 500, 1000, 2500] {
+        client.set_burn_rate_bps(&admin, &rate);
+        let burned = client.burn_on_buyback(&admin, &xlm);
+        assert_eq!(burned, revenue_bst * rate as i128 / 10_000);
+    }
+}
+
+#[test]
+fn test_total_burned_all_time_accumulates() {
+    let (env, client, admin) = setup();
+    enable(&client, &admin);
+    client.set_burn_rate_bps(&admin, &1000);
+    client.add_to_reserve(&Address::generate(&env), &(4 * MIN_RESERVE));
+
+    let xlm = 1_000_000_000;
+    let per_burn = (xlm * 1_000_000 / 2000) * 1000 / 10_000;
+
+    client.burn_on_buyback(&admin, &xlm);
+    client.burn_on_buyback(&admin, &xlm);
+
+    assert_eq!(client.get_total_burned_all_time(), per_burn * 2);
+}
