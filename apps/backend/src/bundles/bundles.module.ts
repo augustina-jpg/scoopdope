@@ -9,6 +9,7 @@ import { EnrollmentsModule } from '../enrollments/enrollments.module';
 import { StellarModule } from '../stellar/stellar.module';
 import { CredentialsModule } from '../credentials/credentials.module';
 import { UsersModule } from '../users/users.module';
+import { PaymentsModule } from '../payments/payments.module';
 
 @Module({
   imports: [
@@ -17,6 +18,7 @@ import { UsersModule } from '../users/users.module';
     StellarModule,
     CredentialsModule,
     UsersModule,
+    PaymentsModule,
   ],
   providers: [BundlesService],
   controllers: [BundlesController, AdminBundlesController],

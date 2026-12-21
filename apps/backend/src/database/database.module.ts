@@ -5,6 +5,7 @@ import { DatabaseController } from './database.controller';
 import { MigrationRunnerService } from './migration-runner.service';
 import { SeedService } from './seeds/seed.service';
 import { DatabasePoolService } from './database-pool.service';
+import { DatabasePoolHealthIndicator } from './database-pool.health';
 import { MetricsModule } from '../metrics/metrics.module';
 
 @Module({
@@ -14,7 +15,17 @@ import { MetricsModule } from '../metrics/metrics.module';
     MetricsModule,
   ],
   controllers: [DatabaseController],
-  providers: [MigrationRunnerService, SeedService, DatabasePoolService],
-  exports: [MigrationRunnerService, SeedService, DatabasePoolService],
+  providers: [
+    MigrationRunnerService,
+    SeedService,
+    DatabasePoolService,
+    DatabasePoolHealthIndicator,
+  ],
+  exports: [
+    MigrationRunnerService,
+    SeedService,
+    DatabasePoolService,
+    DatabasePoolHealthIndicator,
+  ],
 })
 export class DatabaseModule {}

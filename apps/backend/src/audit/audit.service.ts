@@ -138,6 +138,35 @@ export class AuditService {
     });
   }
 
+  /**
+   * Anonymises all audit log rows belonging to a user as part of a GDPR
+   * right-to-erasure request. The IP address is replaced with `0.0.0.0` and
+   * user agent / metadata (which may contain PII) are cleared.
+   *
+   * This method only uses the injected repository, so it participates in any
+   * surrounding transaction when called with a transactional manager-backed
+   * repository.
+   */
+  async anonymizeIpAddressesForUser(userId: string): Promise<number> {
+    const result = await this.auditLogRepository
+      .createQueryBuilder()
+      .update(AuditLog)
+      .set({
+        ipAddress: '0.0.0.0',
+        userAgent: null,
+        metadata: null,
+      })
+      .where('actor = :userId', { userId })
+      .execute();
+
+    const affected = result.affected ?? 0;
+    this.logger.log(
+      `audit: anonymised ${affected} log entr${affected === 1 ? 'y' : 'ies'} for erased user`,
+    );
+
+    return affected;
+  }
+
   findByUser(userId: string): AuditEntry[] {
     return this.entries.filter((entry) => entry.actor === userId);
   }

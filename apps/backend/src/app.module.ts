@@ -4,6 +4,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { CacheModule } from '@nestjs/cache-manager';
 import { APP_FILTER, APP_INTERCEPTOR, APP_GUARD } from '@nestjs/core';
 import { EventEmitterModule } from '@nestjs/event-emitter';
+import { ScheduleModule } from '@nestjs/schedule';
 import { json, urlencoded } from 'express';
 import { DataSource } from 'typeorm';
 
@@ -24,6 +25,7 @@ import { QuestionUpvote } from './qa/question-upvote.entity';
 // ── Modules ─────────────────────────────────────────────────────────────────────
 
 import { UsersModule } from './users/users.module';
+import { UserErasureModule } from './users/user-erasure.module';
 import { AuthModule } from './auth/auth.module';
 import { CoursesModule } from './courses/courses.module';
 import { EnrollmentsModule } from './enrollments/enrollments.module';
@@ -90,6 +92,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
 @Module({
   imports: [
     EventEmitterModule.forRoot(),
+    ScheduleModule.forRoot(),
     ConfigModule.forRoot({
       isGlobal: true,
       load: [configuration],
@@ -132,6 +135,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
       inject: [ConfigService],
     }),
     UsersModule,
+    UserErasureModule,
     AuthModule,
     CoursesModule,
     EnrollmentsModule,
@@ -186,6 +190,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     IpAllowlistGuard,
     GracefulShutdownService,
   ],
+  exports: [UserErasureModule],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {
