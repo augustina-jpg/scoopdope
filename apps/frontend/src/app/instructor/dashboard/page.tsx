@@ -1,10 +1,69 @@
-'use client';
+import type { Metadata } from 'next';
+import InstructorDashboardClient from './InstructorDashboardClient';
 
-import { useEffect, useState, useMemo } from 'react';
-import { useRouter } from 'next/navigation';
-import Link from 'next/link';
-import api from '@/lib/api';
-import { useAuth } from '@/lib/auth-context';
+const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL ?? 'https://scoopdope.com';
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
+
+interface InstructorProfile {
+  name?: string | null;
+  username?: string | null;
+  bio?: string | null;
+  avatarUrl?: string | null;
+}
+
+function truncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1).trimEnd()}…`;
+}
+
+export async function generateMetadata({
+  params,
+}: {
+  params: { id: string };
+}): Promise<Metadata> {
+  let profile: InstructorProfile | null = null;
+
+  try {
+    const res = await fetch(`${API_URL}/v1/instructors/${encodeURIComponent(params.id)}`, {
+      next: { revalidate: 300 },
+    });
+    if (res.ok) {
+      profile = (await res.json()) as InstructorProfile;
+    }
+  } catch {
+    profile = null;
+  }
+
+  const name = profile?.name ?? profile?.username ?? 'Instructor';
+  const bio = profile?.bio?.trim()
+    ? truncate(profile.bio.trim(), 160)
+    : `View ${name}'s courses and profile on scoopdope.`;
+  const avatar = profile?.avatarUrl ?? `${SITE_URL}/images/og-default.png`;
+  const pageUrl = `${SITE_URL}/instructors/${params.id}`;
+
+  return {
+    title: `${name} | scoopdope`,
+    description: bio,
+    openGraph: {
+      type: 'profile',
+      url: pageUrl,
+      title: name,
+      description: bio,
+      siteName: 'scoopdope',
+      images: [{ url: avatar, alt: name }],
+    },
+    twitter: {
+      card: 'summary',
+      title: name,
+      description: bio,
+      images: [avatar],
+    },
+  };
+}
+
+export default function InstructorDashboardPage() {
+  return <InstructorDashboardClient />;
+}
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -114,7 +173,7 @@ function SkeletonRow({ cols }: { cols: number }) {
 
 // ─── Main page ──────────────────────────────────────────────────────────────
 
-export default function InstructorDashboardPage() {
+export default function InstructorDashboardClient() {
   const { state } = useAuth();
   const router = useRouter();
 

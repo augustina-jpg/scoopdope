@@ -5,6 +5,7 @@ import { firstValueFrom } from 'rxjs';
 import { Queue, Worker, Job } from 'bullmq';
 import { BatchService, BatchPayloadItem } from './batch.service';
 import { WebhookDeliveryService } from '../webhooks/webhook-delivery.service';
+import { DlqService } from '../dlq/dlq.service';
 
 export interface EnrollmentBatchItem {
   userId: string;
@@ -27,6 +28,7 @@ export class BatchQueueService implements OnModuleInit, OnModuleDestroy {
     private readonly configService: ConfigService,
     private readonly httpService: HttpService,
     private readonly webhookDeliveryService: WebhookDeliveryService,
+    private readonly dlqService: DlqService,
   ) {
     const redisUrl = this.configService.get<string>('redis.url');
     const maxRetries = this.configService.get<number>('batch.maxRetries');
@@ -80,6 +82,23 @@ export class BatchQueueService implements OnModuleInit, OnModuleDestroy {
       } catch (err: any) {
         this.logger.error('Failed handling webhook delivery failure', err?.stack || err);
       }
+
+      const maxAttempts = job.opts.attempts ?? 1;
+      const isTerminalFailure = (job.attemptsMade ?? 0) >= maxAttempts;
+      if (isTerminalFailure) {
+        try {
+          await this.dlqService.enqueue({
+            jobType: job.name,
+            queueName: 'webhook-delivery',
+            jobId: job.id,
+            payload: job.data,
+            error: failedReason,
+          });
+          await this.sendAlert(job, failedReason, 'webhook-delivery');
+        } catch (err: any) {
+          this.logger.error('Failed handling terminal webhook failure', err?.stack || err);
+        }
+      }
     });
 
     this.worker = new Worker(
@@ -113,8 +132,14 @@ export class BatchQueueService implements OnModuleInit, OnModuleDestroy {
 
       if (isTerminalFailure) {
         try {
-          await this.moveToDlq(job, failedReason);
-          await this.sendAlert(job, failedReason);
+          await this.dlqService.enqueue({
+            jobType: job.name,
+            queueName: 'batch',
+            jobId: job.id,
+            payload: job.data,
+            error: failedReason,
+          });
+          await this.sendAlert(job, failedReason, 'batch');
           await this.batchService.markJobFailed(job.data.batchJobId, failedReason);
         } catch (err: any) {
           this.logger.error('Failed handling terminal batch failure', err?.stack || err);
@@ -184,19 +209,10 @@ export class BatchQueueService implements OnModuleInit, OnModuleDestroy {
     return batchJob;
   }
 
-  private async moveToDlq(job: Job, failedReason: string) {
-    await this.dlq.add(`${job.name}-failed`, {
-      batchJobId: job.data.batchJobId,
-      originalJobId: job.id,
-      data: job.data,
-      failedReason,
-    });
-  }
-
-  private async sendAlert(job: Job, failedReason: string) {
+  private async sendAlert(job: Job, failedReason: string, queueName: string) {
     const slackUrl = this.configService.get<string>('batch.alertSlackWebhookUrl');
     const pagerDutyKey = this.configService.get<string>('batch.alertPagerDutyRoutingKey');
-    const summary = `Batch job failed permanently: type=${job.name} jobId=${job.data.batchJobId} reason=${failedReason}`;
+    const summary = `JOB_DEAD_LETTERED queue=${queueName} type=${job.name} jobId=${job.id} reason=${failedReason}`;
 
     if (slackUrl) {
       await this.sendSlackAlert(slackUrl, summary);
@@ -208,7 +224,9 @@ export class BatchQueueService implements OnModuleInit, OnModuleDestroy {
 
     if (!slackUrl && !pagerDutyKey) {
       this.logger.warn('No batch alert destination configured. Terminal failure not alerted.', {
-        batchJobId: job.data.batchJobId,
+        queueName,
+        jobType: job.name,
+        jobId: job.id,
         reason: failedReason,
       });
     }

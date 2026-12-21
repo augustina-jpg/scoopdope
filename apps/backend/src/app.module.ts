@@ -20,6 +20,7 @@ import { SupportTicketAttachment } from './support-tickets/support-ticket-attach
 import { Question } from './qa/question.entity';
 import { Answer } from './qa/answer.entity';
 import { QuestionUpvote } from './qa/question-upvote.entity';
+import { DeadLetterJob } from './dlq/dead-letter-job.entity';
 
 // ── Modules ─────────────────────────────────────────────────────────────────────
 
@@ -44,6 +45,7 @@ import { SupportTicketsModule } from './support-tickets/support-tickets.module';
 import { QaModule } from './qa/qa.module';
 import { HealthModule } from './health/health.module';
 import { MessagesModule } from './messages/messages.module';
+import { DlqModule } from './dlq/dlq.module';
 import * as redisStore from 'cache-manager-redis-store';
 import configuration from './config/configuration';
 import { validationSchema } from './config/validation.schema';
@@ -125,6 +127,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
           Question,
           Answer,
           QuestionUpvote,
+          DeadLetterJob,
         ],
         synchronize: configService.get('environment') !== 'production',
         logging: configService.get('environment') !== 'production',
@@ -173,6 +176,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     BadgesModule,
     SupportTicketsModule,
     MessagesModule,
+    DlqModule,
     RateLimitModule,
     ApiVersionModule,
     MonitoringModule,

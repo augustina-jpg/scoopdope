@@ -1,28 +1,119 @@
-'use client';
-
-import { useEffect, useState } from 'react';
-import { useParams } from 'next/navigation';
-
-interface CredentialData {
-  learnerName: string;
-  courseName: string;
-  issueDate: string;
-  onChainStatus: string;
-  txHash?: string;
-  verified?: boolean;
-}
-
-type FetchState =
-  | { status: 'loading' }
-  | { status: 'not-found' }
-  | { status: 'error'; message: string }
-  | { status: 'success'; data: CredentialData };
+import type { Metadata } from 'next';
+import VerifyCredentialClient from './VerifyCredentialClient';
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
 
-const STELLAR_NETWORK =
-  process.env.NEXT_PUBLIC_STELLAR_NETWORK || 'testnet';
+const SITE_URL =
+  process.env.NEXT_PUBLIC_SITE_URL || 'https://scoopdope.com';
+
+interface CredentialMetadataData {
+  learnerName: string;
+  courseName: string;
+  issueDate: string;
+}
+
+function formatMetadataDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return date.toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+}
+
+export async function generateMetadata({
+  params,
+}: {
+  params: { credentialHash: string };
+}): Promise<Metadata> {
+  const credentialHash = params?.credentialHash;
+  const fallbackTitle = 'Certificate Verification';
+  const fallbackDescription =
+    'Verify the authenticity of an on-chain credential issued on scoopdope.';
+
+  if (!credentialHash) {
+    return {
+      title: fallbackTitle,
+      description: fallbackDescription,
+      openGraph: {
+        title: fallbackTitle,
+        description: fallbackDescription,
+        type: 'website',
+        url: `${SITE_URL}/verify`,
+      },
+      twitter: {
+        card: 'summary_large_image',
+        title: fallbackTitle,
+        description: fallbackDescription,
+      },
+    };
+  }
+
+  let data: CredentialMetadataData | null = null;
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/v1/credentials/verify/${encodeURIComponent(
+        credentialHash,
+      )}`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      },
+    );
+    if (response.ok) {
+      data = (await response.json()) as CredentialMetadataData;
+    }
+  } catch {
+    data = null;
+  }
+
+  const title = data?.courseName
+    ? `Certificate: ${data.courseName}`
+    : fallbackTitle;
+  const description = data?.learnerName
+    ? `Issued to ${data.learnerName}${
+        data.issueDate ? ` on ${formatMetadataDate(data.issueDate)}` : ''
+      }`
+    : fallbackDescription;
+  const imageUrl = `${SITE_URL}/api/og/certificate/${encodeURIComponent(
+    credentialHash,
+  )}`;
+  const pageUrl = `${SITE_URL}/verify/${encodeURIComponent(credentialHash)}`;
+
+  return {
+    title,
+    description,
+    openGraph: {
+      title,
+      description,
+      type: 'website',
+      url: pageUrl,
+      images: [
+        {
+          url: imageUrl,
+          width: 1200,
+          height: 630,
+          alt: title,
+        },
+      ],
+    },
+    twitter: {
+      card: 'summary_large_image',
+      title,
+      description,
+      images: [imageUrl],
+    },
+  };
+}
+
+export default function VerifyCredentialPage() {
+  return <VerifyCredentialClient />;
+}
 
 function getExplorerUrl(txHash: string): string {
   const base =
@@ -44,7 +135,7 @@ function formatDate(value: string): string {
   });
 }
 
-export default function VerifyCredentialPage() {
+export function VerifyCredentialClient() {
   const params = useParams<{ credentialHash: string }>();
   const credentialHash = params?.credentialHash;
   const [state, setState] = useState<FetchState>({ status: 'loading' });
