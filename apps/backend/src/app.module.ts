@@ -4,6 +4,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { CacheModule } from '@nestjs/cache-manager';
 import { APP_FILTER, APP_INTERCEPTOR, APP_GUARD } from '@nestjs/core';
 import { EventEmitterModule } from '@nestjs/event-emitter';
+import { ScheduleModule } from '@nestjs/schedule';
 import { json, urlencoded } from 'express';
 import { DataSource } from 'typeorm';
 
@@ -21,6 +22,7 @@ import { Question } from './qa/question.entity';
 import { Answer } from './qa/answer.entity';
 import { QuestionUpvote } from './qa/question-upvote.entity';
 import { DeadLetterJob } from './dlq/dead-letter-job.entity';
+import { Job } from './jobs/job.entity';
 
 // ── Modules ─────────────────────────────────────────────────────────────────────
 
@@ -55,11 +57,14 @@ import { UserRateLimitGuard } from './rate-limit/user-rate-limit.guard';
 import { AccessControlModule } from './access-control/access-control.module';
 import { BatchModule } from './batch/batch.module';
 import { ImportExportModule } from './import-export/import-export.module';
+import { ScormModule } from './import-export/scorm/scorm.module';
 import { CollaborationModule } from './collaboration/collaboration.module';
+import { JobsModule } from './jobs/jobs.module';
 import { AuthLoggerMiddleware } from './auth/auth-logger.middleware';
 import { CsrfMiddleware } from './common/middleware/csrf.middleware';
 import { EtagMiddleware } from './common/middleware/etag.middleware';
 import { IpAllowlistGuard } from './common/guards/ip-allowlist.guard';
+import { ContractTtlService } from './common/services/contract-ttl.service';
 
 // Global request body size limit (1MB) applied to all routes.
 const BODY_SIZE_LIMIT = '1mb';
@@ -92,6 +97,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
 @Module({
   imports: [
     EventEmitterModule.forRoot(),
+    ScheduleModule.forRoot(),
     ConfigModule.forRoot({
       isGlobal: true,
       load: [configuration],
@@ -128,6 +134,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
           Answer,
           QuestionUpvote,
           DeadLetterJob,
+          Job,
         ],
         synchronize: configService.get('environment') !== 'production',
         logging: configService.get('environment') !== 'production',
@@ -150,6 +157,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     WebhooksModule,
     ModerationModule,
     ImportExportModule,
+    ScormModule,
     SearchModule,
     BatchModule,
     ApiUsageModule,
@@ -157,8 +165,6 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     CohortsModule,
     CdnModule,
     AccessControlModule,
-    BatchModule,
-    ImportExportModule,
     CollaborationModule,
     RateLimitModule,
     AuditModule,
@@ -177,7 +183,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     SupportTicketsModule,
     MessagesModule,
     DlqModule,
-    RateLimitModule,
+    JobsModule,
     ApiVersionModule,
     MonitoringModule,
     ApiDocsModule,
@@ -189,6 +195,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     },
     IpAllowlistGuard,
     GracefulShutdownService,
+    ContractTtlService,
   ],
 })
 export class AppModule implements NestModule {

@@ -1,4 +1,4 @@
-.PHONY: help setup check-tools .env install dev test lint migrate seed build-contracts docker-up docker-down
+.PHONY: help setup check-tools .env install dev test lint migrate seed build-contracts docker-up docker-down replay-events
 
 help:
 	@echo "Available commands:"
@@ -14,6 +14,7 @@ help:
 	@echo "  make build-contracts - Build all smart contracts"
 	@echo "  make docker-up       - Start PostgreSQL and Redis via Docker Compose"
 	@echo "  make docker-down     - Stop and remove Docker Compose services"
+	@echo "  make replay-events   - Replay on-chain contract events to rehydrate DB state (set DRY_RUN=1 for a read-only report)"
 
 setup: check-tools .env install migrate seed
 	@echo "✅ Local environment ready. Run: make dev"
@@ -72,3 +73,12 @@ docker-up:
 docker-down:
 	@echo "==> Stopping Docker services..."
 	docker compose down
+
+replay-events:
+	@echo "==> Replaying on-chain contract events..."
+	@if [ "$(DRY_RUN)" = "1" ] || [ "$(DRY_RUN)" = "true" ]; then \
+		echo "    (dry-run mode: no database changes will be made)"; \
+		npx ts-node scripts/replay-chain-events.ts --dry-run; \
+	else \
+		npx ts-node scripts/replay-chain-events.ts; \
+	fi

@@ -6,6 +6,8 @@ import { Queue, Worker, Job } from 'bullmq';
 import { BatchService, BatchPayloadItem } from './batch.service';
 import { WebhookDeliveryService } from '../webhooks/webhook-delivery.service';
 import { DlqService } from '../dlq/dlq.service';
+import { JobsService } from '../jobs/jobs.service';
+import { JobType } from '../jobs/entities/job.entity';
 
 export interface EnrollmentBatchItem {
   userId: string;
@@ -29,6 +31,7 @@ export class BatchQueueService implements OnModuleInit, OnModuleDestroy {
     private readonly httpService: HttpService,
     private readonly webhookDeliveryService: WebhookDeliveryService,
     private readonly dlqService: DlqService,
+    private readonly jobsService: JobsService,
   ) {
     const redisUrl = this.configService.get<string>('redis.url');
     const maxRetries = this.configService.get<number>('batch.maxRetries');
@@ -109,14 +112,33 @@ export class BatchQueueService implements OnModuleInit, OnModuleDestroy {
           throw new Error('Missing batchJobId');
         }
 
-        if (job.name === 'users') {
-          await this.batchService.processUserBatch(batchJobId);
-        } else if (job.name === 'courses') {
-          await this.batchService.processCourseBatch(batchJobId);
-        } else if (job.name === 'enrollments') {
-          await this.batchService.processEnrollmentBatch(batchJobId);
-        } else {
-          throw new Error(`Unsupported batch job type: ${job.name}`);
+        const trackedJobId = job.data.jobId as string | undefined;
+        if (trackedJobId) {
+          await this.jobsService.markRunning(trackedJobId);
+        }
+
+        try {
+          if (job.name === 'users') {
+            await this.batchService.processUserBatch(batchJobId);
+          } else if (job.name === 'courses') {
+            await this.batchService.processCourseBatch(batchJobId);
+          } else if (job.name === 'enrollments') {
+            await this.batchService.processEnrollmentBatch(batchJobId);
+          } else {
+            throw new Error(`Unsupported batch job type: ${job.name}`);
+          }
+
+          if (trackedJobId) {
+            await this.jobsService.markCompleted(trackedJobId, { batchJobId });
+          }
+        } catch (error: any) {
+          if (trackedJobId) {
+            await this.jobsService.markFailed(
+              trackedJobId,
+              error?.message || 'Unknown batch failure',
+            );
+          }
+          throw error;
         }
       },
       {
@@ -205,8 +227,13 @@ export class BatchQueueService implements OnModuleInit, OnModuleDestroy {
     }
 
     const batchJob = await this.batchService.createEnrollmentBatch(payload, createdById);
-    await this.queue.add('enrollments', { batchJobId: batchJob.id });
-    return batchJob;
+    const trackedJob = await this.jobsService.createJob(JobType.BATCH_ENROLLMENT, {
+      batchJobId: batchJob.id,
+      itemCount: payload.length,
+      createdById,
+    });
+    await this.queue.add('enrollments', { batchJobId: batchJob.id, jobId: trackedJob.id });
+    return { ...batchJob, jobId: trackedJob.id };
   }
 
   private async sendAlert(job: Job, failedReason: string, queueName: string) {
