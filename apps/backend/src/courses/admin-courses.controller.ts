@@ -309,9 +309,9 @@ export class AdminCoursesController {
   @Delete(':id')
   @Roles('admin')
   @AuditLog('admin.course_deleted')
-  @ApiOperation({ summary: 'Delete a course (admin only)' })
-  @ApiResponse({ status: 200, description: 'Course deleted' })
-  @ApiResponse({ status: 400, description: 'Cannot delete published or pending courses' })
+  @ApiOperation({ summary: 'Soft-delete a course (admin only). Sets deleted_at; the row is preserved.' })
+  @ApiResponse({ status: 200, description: 'Course soft-deleted' })
+  @ApiResponse({ status: 400, description: 'Cannot delete published or pending courses without archiving first' })
   @ApiResponse({ status: 404, description: 'Course not found' })
   async deleteCourse(
     @Param('id') id: string,
@@ -324,7 +324,7 @@ export class AdminCoursesController {
       throw new BadRequestException('Cannot delete published or pending courses. Archive first.');
     }
 
-    await this.coursesService.delete(id);
+    await this.coursesService.softDelete(id);
 
     await this.auditService.log(
       AuditAction.COURSE_DELETED,
@@ -333,12 +333,56 @@ export class AdminCoursesController {
       {
         resourceType: 'course',
         resourceId: id,
-        metadata: { courseTitle: course.title },
+        metadata: { courseTitle: course.title, operation: 'soft_delete' },
         ipAddress: req.ip,
         userAgent: req.headers?.['user-agent'],
       },
     );
 
-    return { success: true };
+    return { success: true, deleted: 'soft' };
+  }
+
+  @Delete(':id/purge')
+  @Roles('admin')
+  @ApiOperation({
+    summary: 'Hard-delete a course permanently (admin only). Requires purge=true query param.',
+    description:
+      'Irreversible. Only use after the retention window (e.g. GDPR erasure). ' +
+      'Certificates for this course are preserved because the FK is SET NULL.',
+  })
+  @ApiResponse({ status: 200, description: 'Course permanently deleted' })
+  @ApiResponse({ status: 400, description: 'purge=true query param is required' })
+  @ApiResponse({ status: 404, description: 'Course not found' })
+  async hardDeleteCourse(
+    @Param('id') id: string,
+    @Query('purge') purge: string,
+    @Req() req: { user: { id: string }; ip: string; headers: Record<string, string> },
+  ) {
+    if (purge !== 'true') {
+      throw new BadRequestException(
+        'Hard-delete requires the purge=true query parameter to prevent accidental data loss.',
+      );
+    }
+
+    // Load with withDeleted so an already-soft-deleted course can be purged.
+    const course = await this.coursesService.findOneAdmin(id);
+    if (!course) throw new NotFoundException('Course not found');
+
+    await this.coursesService.hardDelete(id);
+
+    await this.auditService.log(
+      AuditAction.COURSE_DELETED,
+      req.user.id,
+      true,
+      {
+        resourceType: 'course',
+        resourceId: id,
+        metadata: { courseTitle: course.title, operation: 'hard_delete' },
+        ipAddress: req.ip,
+        userAgent: req.headers?.['user-agent'],
+      },
+    );
+
+    return { success: true, deleted: 'hard' };
   }
 }
