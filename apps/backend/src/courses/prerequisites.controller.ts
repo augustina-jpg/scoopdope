@@ -61,6 +61,7 @@ export class PrerequisitesController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden' })
   @ApiResponse({ status: 404, description: 'Not found' })
+  @ApiResponse({ status: 422, description: 'Unprocessable entity - prerequisite would create a circular dependency' })
   @ApiResponse({ status: 429, description: 'Too many requests' })
   @ApiResponse({ status: 500, description: 'Internal server error' })
   addPrerequisite(
@@ -101,5 +102,25 @@ export class PrerequisitesController {
     @Body('adminOverride') adminOverride?: boolean,
   ) {
     return this.prereqService.validatePrerequisites(userId, courseId, adminOverride ?? false);
+  }
+}
+
+@ApiTags('admin-prerequisites')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard, RolesGuard)
+@Controller('admin/prerequisites')
+export class AdminPrerequisitesController {
+  constructor(private readonly prereqService: PrerequisitesService) {}
+
+  @Post('validate-graph')
+  @Roles('admin')
+  @ApiOperation({ summary: 'Validate the entire prerequisite graph and report all cycles' })
+  @ApiResponse({ status: 400, description: 'Bad request' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
+  @ApiResponse({ status: 500, description: 'Internal server error' })
+  validateGraph() {
+    return this.prereqService.validateGraph();
   }
 }
