@@ -6,13 +6,28 @@ import { MetricsService } from '../metrics/metrics.service';
 
 describe('StellarService - Graceful Shutdown', () => {
   let service: StellarService;
-  let module: TestingModule;
+  let testingModule: TestingModule;
   let configService: ConfigService;
+  let mockMetrics: {
+    observeStellarRpcLatency: jest.Mock;
+    incrementStellarRpcTimeout: jest.Mock;
+    incrementStellarTransaction: jest.Mock;
+    incrementStellarTransactionFailure: jest.Mock;
+    setStellarRpcUp: jest.Mock;
+  };
 
   beforeEach(async () => {
     const mockCache = {
       get: jest.fn(),
       set: jest.fn(),
+    };
+
+    mockMetrics = {
+      observeStellarRpcLatency: jest.fn(),
+      incrementStellarRpcTimeout: jest.fn(),
+      incrementStellarTransaction: jest.fn(),
+      incrementStellarTransactionFailure: jest.fn(),
+      setStellarRpcUp: jest.fn(),
     };
 
     const mockConfigService = {
@@ -32,7 +47,7 @@ describe('StellarService - Graceful Shutdown', () => {
       }),
     };
 
-    module = await Test.createTestingModule({
+    testingModule = await Test.createTestingModule({
       providers: [
         StellarService,
         {
@@ -45,20 +60,17 @@ describe('StellarService - Graceful Shutdown', () => {
         },
         {
           provide: MetricsService,
-          useValue: {
-            observeStellarRpcLatency: jest.fn(),
-            incrementStellarRpcTimeout: jest.fn(),
-          },
+          useValue: mockMetrics,
         },
       ],
     }).compile();
 
-    service = module.get<StellarService>(StellarService);
-    configService = module.get<ConfigService>(ConfigService);
+    service = testingModule.get<StellarService>(StellarService);
+    configService = testingModule.get<ConfigService>(ConfigService);
   });
 
   afterEach(async () => {
-    await module.close();
+    await testingModule.close();
   });
 
   describe('onApplicationShutdown', () => {
@@ -95,7 +107,7 @@ describe('StellarService - Graceful Shutdown', () => {
 
       // Simulate pending transactions that never complete
       service['pendingTransactionCount'] = 3;
-      service['SHUTDOWN_TIMEOUT_MS'] = 100; // Set short timeout for testing
+      (service as unknown as Record<string, number>)['SHUTDOWN_TIMEOUT_MS'] = 100; // Set short timeout for testing
 
       await service.onApplicationShutdown('SIGTERM');
 
@@ -118,7 +130,7 @@ describe('StellarService - Graceful Shutdown', () => {
         service['pendingTransactionCount'] = 0;
       }, 50);
 
-      service['SHUTDOWN_TIMEOUT_MS'] = 1000; // Long timeout
+      (service as unknown as Record<string, number>)['SHUTDOWN_TIMEOUT_MS'] = 1000; // Long timeout
 
       await service.onApplicationShutdown('SIGTERM');
 
@@ -167,10 +179,12 @@ describe('StellarService - Graceful Shutdown', () => {
     it('should track transaction execution and maintain counter', async () => {
       const mockAsyncFn = jest.fn().mockResolvedValue('transaction-hash-123');
 
-      const result = await service['trackTransaction'](mockAsyncFn);
+      const result = await service['trackTransaction']('record_progress', mockAsyncFn);
 
       expect(result).toBe('transaction-hash-123');
       expect(mockAsyncFn).toHaveBeenCalled();
+      expect(mockMetrics.incrementStellarTransaction).toHaveBeenCalledWith('record_progress');
+      expect(mockMetrics.incrementStellarTransactionFailure).not.toHaveBeenCalled();
       expect(service['pendingTransactionCount']).toBe(0);
     });
 
@@ -178,10 +192,11 @@ describe('StellarService - Graceful Shutdown', () => {
       const mockError = new Error('Transaction failed');
       const mockAsyncFn = jest.fn().mockRejectedValue(mockError);
 
-      await expect(service['trackTransaction'](mockAsyncFn)).rejects.toThrow(
+      await expect(service['trackTransaction']('mint_reward', mockAsyncFn)).rejects.toThrow(
         'Transaction failed'
       );
 
+      expect(mockMetrics.incrementStellarTransactionFailure).toHaveBeenCalledWith('mint_reward');
       expect(service['pendingTransactionCount']).toBe(0);
     });
 
@@ -191,9 +206,9 @@ describe('StellarService - Graceful Shutdown', () => {
           setTimeout(() => resolve(`tx-${delay}`), delay);
         });
 
-      const promise1 = service['trackTransaction'](() => delayedTransaction(50));
-      const promise2 = service['trackTransaction'](() => delayedTransaction(100));
-      const promise3 = service['trackTransaction'](() => delayedTransaction(30));
+      const promise1 = service['trackTransaction']('issue_credential', () => delayedTransaction(50));
+      const promise2 = service['trackTransaction']('mint_certificate', () => delayedTransaction(100));
+      const promise3 = service['trackTransaction']('transfer', () => delayedTransaction(30));
 
       expect(service['pendingTransactionCount']).toBe(3);
 
@@ -225,7 +240,7 @@ describe('StellarService - Graceful Shutdown', () => {
         }),
       };
 
-      module = await Test.createTestingModule({
+      testingModule = await Test.createTestingModule({
         providers: [
           StellarService,
           {
@@ -238,15 +253,12 @@ describe('StellarService - Graceful Shutdown', () => {
           },
           {
             provide: MetricsService,
-            useValue: {
-              observeStellarRpcLatency: jest.fn(),
-              incrementStellarRpcTimeout: jest.fn(),
-            },
+            useValue: mockMetrics,
           },
         ],
       }).compile();
 
-      service = module.get<StellarService>(StellarService);
+      service = testingModule.get<StellarService>(StellarService);
 
       expect(() => {
         service['ensureSecretKeyConfigured']();
