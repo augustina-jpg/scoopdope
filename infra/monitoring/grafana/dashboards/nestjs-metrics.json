@@ -303,10 +303,75 @@
         ]
       },
       {
+        "id": 23,
+        "title": "Stellar Transaction Failure Rate",
+        "type": "timeseries",
+        "gridPos": { "x": 0, "y": 34, "w": 8, "h": 6 },
+        "description": "Share of Stellar transactions (Soroban + Horizon) that failed after retries. Alert fires above 1%.",
+        "targets": [
+          {
+            "expr": "sum(rate(stellar_transactions_failed_total[10m])) by (operation) / clamp_min(sum(rate(stellar_transactions_total[10m])), 1e-9) * 100",
+            "legendFormat": "{{operation}} failures (%)"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "unit": "percent",
+            "thresholds": { "mode": "absolute", "steps": [{ "value": 0, "color": "green" }, { "value": 1, "color": "red" }] }
+          }
+        }
+      },
+      {
+        "id": 24,
+        "title": "Stellar RPC Throughput (success vs failed)",
+        "type": "timeseries",
+        "gridPos": { "x": 8, "y": 34, "w": 8, "h": 6 },
+        "targets": [
+          {
+            "expr": "sum(rate(stellar_transactions_total[5m])) by (operation)",
+            "legendFormat": "{{operation}} attempted"
+          },
+          {
+            "expr": "sum(rate(stellar_transactions_failed_total[5m])) by (operation)",
+            "legendFormat": "{{operation}} failed"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": { "unit": "ops" }
+        }
+      },
+      {
+        "id": 25,
+        "title": "Soroban RPC Availability",
+        "type": "stat",
+        "gridPos": { "x": 16, "y": 34, "w": 4, "h": 6 },
+        "description": "Probe of the Soroban RPC endpoint. 0 means the node is unreachable.",
+        "targets": [
+          {
+            "expr": "min(up{job=\"stellar-soroban-rpc\"})",
+            "legendFormat": "scrape up"
+          },
+          {
+            "expr": "min(probe_success{job=\"stellar-soroban-rpc\"})",
+            "legendFormat": "probe success"
+          },
+          {
+            "expr": "min(stellar_rpc_up{endpoint=\"soroban\"})",
+            "legendFormat": "app probe"
+          }
+        ],
+        "fieldConfig": {
+          "defaults": {
+            "color": { "mode": "thresholds" },
+            "thresholds": { "mode": "absolute", "steps": [{ "value": 0, "color": "red" }, { "value": 1, "color": "green" }] }
+          }
+        }
+      },
+      {
         "id": 17,
         "title": "Event Loop Lag",
         "type": "timeseries",
-        "gridPos": { "x": 0, "y": 34, "w": 8, "h": 6 },
+        "gridPos": { "x": 0, "y": 41, "w": 8, "h": 6 },
         "targets": [
           {
             "expr": "nodejs_eventloop_lag_seconds",
@@ -321,7 +386,7 @@
         "id": 18,
         "title": "CPU Usage",
         "type": "timeseries",
-        "gridPos": { "x": 8, "y": 34, "w": 8, "h": 6 },
+        "gridPos": { "x": 8, "y": 41, "w": 8, "h": 6 },
         "targets": [
           {
             "expr": "rate(process_cpu_user_seconds_total[1m])",
@@ -340,7 +405,7 @@
         "id": 19,
         "title": "Active Connections & DB Pool",
         "type": "timeseries",
-        "gridPos": { "x": 16, "y": 34, "w": 8, "h": 6 },
+        "gridPos": { "x": 16, "y": 41, "w": 8, "h": 6 },
         "targets": [
           {
             "expr": "app_active_connections",
@@ -358,7 +423,7 @@
       }
     ],
     "schemaVersion": 38,
-    "version": 3
+    "version": 4
   },
   "overwrite": true
 }

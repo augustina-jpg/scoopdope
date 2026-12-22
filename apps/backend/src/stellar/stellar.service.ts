@@ -25,6 +25,7 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import { redactErrorMessage } from '../common/utils/log-redactor';
+import { sanitizeWalletString } from './wallet-sanitizer.util';
 import { MetricsService } from '../metrics/metrics.service';
 
 const MAX_RETRIES = 3;
@@ -110,7 +111,7 @@ export class StellarService implements OnApplicationShutdown {
       throw new Error('ENROLLMENT_CONTRACT_ID is not configured');
     }
 
-    return this.trackTransaction(() =>
+    return this.trackTransaction('record_enrollment', () =>
       pRetry(
         () =>
           this.invokeContract(this.enrollmentContractId, 'record_enrollment', [
@@ -236,7 +237,7 @@ export class StellarService implements OnApplicationShutdown {
       throw new Error('CERTIFICATE_CONTRACT_ID is not configured');
     }
 
-    return this.trackTransaction(() =>
+    return this.trackTransaction('mint_certificate', () =>
       pRetry(() =>
         this.invokeContract(this.certificateContractId, 'mint_certificate', [
           new Address(recipientPublicKey).toScVal(),
@@ -293,7 +294,7 @@ export class StellarService implements OnApplicationShutdown {
       return cachedTx;
     }
 
-    return this.trackTransaction(async () => {
+    return this.trackTransaction('issue_credential', async () => {
       try {
         await pRetry(() => this.recordProgressOnChain(recipientPublicKey, courseId), RETRY_OPTIONS);
         this.logger.log(`Progress recorded on Soroban for ${courseId}`);
@@ -358,7 +359,7 @@ export class StellarService implements OnApplicationShutdown {
     _progressPct: number
   ): Promise<string> {
     this.ensureSecretKeyConfigured();
-    return this.trackTransaction(() =>
+    return this.trackTransaction('record_progress', () =>
       pRetry(
         () =>
           this.invokeContract(this.analyticsContractId ?? this.contractId, 'record_progress', [
@@ -432,7 +433,7 @@ export class StellarService implements OnApplicationShutdown {
     if (!this.tokenContractId) {
       throw new Error('TOKEN_CONTRACT_ID not configured');
     }
-    return this.trackTransaction(() =>
+    return this.trackTransaction('mint_reward', () =>
       pRetry(
         () =>
           this.invokeContract(this.tokenContractId, 'mint_reward', [
@@ -455,7 +456,7 @@ export class StellarService implements OnApplicationShutdown {
     if (!contractId) {
       throw new Error('Contract ID is required to extend TTL');
     }
-    return this.trackTransaction(() =>
+    return this.trackTransaction('extend_ttl', () =>
       pRetry(
         () =>
           this.invokeContract(contractId, 'extend_ttl', [
@@ -587,11 +588,18 @@ export class StellarService implements OnApplicationShutdown {
     }
   }
 
-  private async trackTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  /**
+   * Runs a Stellar transaction attempt and records its outcome for the
+   * `stellar_transactions_total` / `stellar_transactions_failed_total`
+   * counters backing the StellarTransactionFailureRate alert (#1542).
+   */
+  private async trackTransaction<T>(operation: string, fn: () => Promise<T>): Promise<T> {
     this.incrementPendingTransactions();
+    this.metricsService.incrementStellarTransaction(operation);
     try {
       return await fn();
     } catch (err: any) {
+      this.metricsService.incrementStellarTransactionFailure(operation);
       if (err instanceof Error) {
         err.message = sanitizeWalletString(err.message);
         if (err.stack) {
@@ -746,7 +754,7 @@ export class StellarService implements OnApplicationShutdown {
     }
 
     try {
-      const balanceStr = await this.getBstBalance(fromPublicKey);
+      const balanceStr = await this.getTokenBalance(fromPublicKey);
       const balance = BigInt(balanceStr);
       if (balance < BigInt(amount)) {
         throw new BadRequestException(
@@ -758,7 +766,7 @@ export class StellarService implements OnApplicationShutdown {
     }
 
     try {
-      return await this.trackTransaction(() =>
+      return await this.trackTransaction('transfer', () =>
         pRetry(
           () =>
             this.invokeContract(this.tokenContractId, 'transfer', [

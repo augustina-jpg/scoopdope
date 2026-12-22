@@ -62,6 +62,24 @@ jobs:
       - name: Test
         run: npm test
 
+  prometheus:
+    name: Monitoring configs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Prometheus alert rules
+        run: |
+          docker run --rm -v "$PWD/infra/monitoring:/cfg:ro" \
+            --entrypoint promtool prom/prometheus:latest \
+            check rules /cfg/prometheus-rules.yml
+
+      - name: Validate Alertmanager routing config
+        run: |
+          docker run --rm -v "$PWD/infra/monitoring:/cfg:ro" \
+            --entrypoint amtool prom/alertmanager:latest \
+            check-config /cfg/alertmanager/config.yml
+
   integration:
     name: Integration (Stellar Testnet)
     runs-on: ubuntu-latest

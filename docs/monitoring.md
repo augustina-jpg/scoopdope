@@ -148,6 +148,10 @@ readinessProbe:
 
 ### Performance Metrics
 - `stellar_rpc_latency_seconds` — Stellar RPC call latency histogram
+- `stellar_rpc_timeouts_total` — Timed-out Stellar RPC calls by method
+- `stellar_transactions_total` — Stellar transaction attempts by operation
+- `stellar_transactions_failed_total` — Stellar transactions that failed after retries, by operation
+- `stellar_rpc_up` — Stellar endpoint reachability per endpoint (1=up, 0=down)
 - `health_check_duration_seconds` — Health check probe duration
 
 ### Health Metrics
@@ -169,7 +173,7 @@ readinessProbe:
 
 ## Grafana Dashboard
 
-A pre-built dashboard is auto-provisioned at startup showing 19 panels across 3 rows:
+A pre-built dashboard is auto-provisioned at startup showing 25 panels across 4 rows:
 
 **Top Row — Service Health**
 - HTTP Request Rate (by method/route/status)
@@ -188,9 +192,16 @@ A pre-built dashboard is auto-provisioned at startup showing 19 panels across 3 
 - Completion Rate (timeseries)
 - Credential Issuance Rate (timeseries)
 
+**Stellar Row — On-Chain Operations**
+- Stellar RPC Latency (p50/p95/p99)
+- Stellar RPC Error Rate (%)
+- Stellar RPC Timeouts (stat)
+- Stellar Transaction Failure Rate (%) — threshold marker at the 1% alert level
+- Stellar RPC Throughput (attempted vs failed transactions)
+- Soroban RPC Availability (stat; blackbox probe, scrape `up`, and in-app probe)
+
 **Bottom Row — System**
 - Cache Hit Rate (%)
-- Stellar RPC Latency (p50/p95/p99)
 - Node.js Memory Usage
 - Event Loop Lag
 - CPU Usage
@@ -208,7 +219,10 @@ Defined in `infra/monitoring/prometheus-rules.yml`:
 | `HealthCheckFailing` | critical | Readiness probe failing for 2m |
 | `HighMemoryUsage` | warning | RSS > 512 MB for 5m |
 | `HighEventLoopLag` | warning | Lag > 1s for 2m |
-| `StellarRpcDegraded` | warning | p95 latency > 2s for 5m |
+| `StellarRpcHighLatency` | warning | Stellar RPC p95 latency > 2s for 5m |
+| `StellarRpcCriticalLatency` | critical | Stellar RPC p95 latency > 5s for 5m |
+| `StellarTransactionFailureRate` | critical | Failed / attempted Stellar transactions > 1% over 10m |
+| `StellarSorobanRpcUnreachable` | critical | Soroban RPC probe unreachable for 2m (`up`/`probe_success`/`stellar_rpc_up` = 0) |
 | `StellarRpcErrors` | critical | RPC errors detected for 2m |
 | `LowEnrollmentRate` | info | < 1 enrollment/hour over 24h |
 | `NoRecommendationsServed` | warning | No recommendations in 2h |

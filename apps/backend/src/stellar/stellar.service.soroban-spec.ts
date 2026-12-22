@@ -71,6 +71,9 @@ describe('StellarService - Soroban Testnet (Integration)', () => {
           useValue: {
             observeStellarRpcLatency: jest.fn(),
             incrementStellarRpcTimeout: jest.fn(),
+            incrementStellarTransaction: jest.fn(),
+            incrementStellarTransactionFailure: jest.fn(),
+            setStellarRpcUp: jest.fn(),
           },
         },
       ],
