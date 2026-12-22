@@ -25,17 +25,24 @@ export class Certificate {
   @Column()
   userId!: string;
 
-  // Why: certificates belong to a user; deleting the user removes them (consider SET NULL to preserve on-chain Stellar records).
-  @ManyToOne(() => User, { onDelete: 'CASCADE' })
+  /**
+   * SET NULL on user hard-delete so on-chain credential records are not
+   * cascade-deleted. Certificate records are legally significant and must
+   * survive user removal. The userId column remains for the audit trail.
+   */
+  @ManyToOne(() => User, { onDelete: 'SET NULL', nullable: true })
   @JoinColumn({ name: 'userId' })
-  user!: User;
+  user!: User | null;
 
   // Why: course certificates reference a course; path certificates leave this null.
   @Column({ nullable: true })
   courseId!: string | null;
 
-  // Why: if a course is deleted, its issued certificates are removed (consider SET NULL to preserve verifiable credential history).
-  @ManyToOne(() => Course, { onDelete: 'CASCADE', nullable: true })
+  /**
+   * SET NULL on course hard-delete. Issued certificates are on-chain records
+   * of credentials earned; they must not be destroyed when a course is removed.
+   */
+  @ManyToOne(() => Course, { onDelete: 'SET NULL', nullable: true })
   @JoinColumn({ name: 'courseId' })
   course!: Course | null;
 
@@ -43,8 +50,11 @@ export class Certificate {
   @Column({ nullable: true })
   learningPathId!: string | null;
 
-  // Why: if a learning path is deleted, its issued certificates are removed (consider SET NULL to preserve verifiable credential history).
-  @ManyToOne(() => LearningPath, { onDelete: 'CASCADE', nullable: true })
+  /**
+   * SET NULL on learning-path hard-delete so path-level certificates are
+   * preserved as verifiable credentials even after path removal.
+   */
+  @ManyToOne(() => LearningPath, { onDelete: 'SET NULL', nullable: true })
   @JoinColumn({ name: 'learningPathId' })
   learningPath!: LearningPath | null;
 

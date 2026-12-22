@@ -90,7 +90,7 @@ export class CoursesService {
     userId?: string | null
   ): Promise<Course> {
     const course = await this.repo.findOne({ where: { id } });
-    if (!course || course.isDeleted) {
+    if (!course || course.deletedAt) {
       throw new NotFoundException(`Course with id ${id} not found`);
     }
 
@@ -201,10 +201,12 @@ export class CoursesService {
 
     // Only PUBLISHED courses are visible in the public catalogue. Draft,
     // under-review, rejected, scheduled and archived courses are excluded here.
+    // TypeORM automatically excludes soft-deleted rows (deleted_at IS NOT NULL)
+    // because @DeleteDateColumn is set on the entity.
     const qb = this.repo
       .createQueryBuilder('course')
       .where('course.status = :publishedStatus', { publishedStatus: CourseStatus.PUBLISHED })
-      .andWhere('course.isDeleted = :isDeleted', { isDeleted: false })
+      .andWhere('course.deleted_at IS NULL')
       .andWhere('(course.visibility IS NULL OR course.visibility != :privateVisibility)', {
         privateVisibility: CourseVisibility.PRIVATE,
       });
@@ -606,7 +608,7 @@ export class CoursesService {
     const courses = await this.repo
       .createQueryBuilder('course')
       .where('course.status = :publishedStatus', { publishedStatus: CourseStatus.PUBLISHED })
-      .andWhere('course.isDeleted = :isDeleted', { isDeleted: false })
+      .andWhere('course.deleted_at IS NULL')
       .andWhere('(course.visibility IS NULL OR course.visibility != :privateVisibility)', {
         privateVisibility: CourseVisibility.PRIVATE,
       })
@@ -651,7 +653,7 @@ export class CoursesService {
       where: { id },
       relations: ['modules', 'modules.lessons'],
     });
-    if (!course || course.isDeleted) {
+    if (!course || course.deletedAt) {
       throw new NotFoundException(`Course with id ${id} not found`);
     }
     return course;
@@ -730,5 +732,92 @@ export class CoursesService {
 
   private async invalidateCache() {
     await this.cacheManager.del(this.CACHE_KEY).catch(() => {});
+  }
+
+  /**
+   * Soft-delete a course by setting `deleted_at`. The row and all its
+   * relations (enrollments, certificates, audit logs) remain intact.
+   * Returns the updated course.
+   */
+  async softDelete(id: string): Promise<void> {
+    const course = await this.repo.findOne({ where: { id } });
+    if (!course) {
+      throw new NotFoundException(`Course with id ${id} not found`);
+    }
+    if (course.deletedAt) {
+      throw new BadRequestException(`Course with id ${id} is already deleted`);
+    }
+    await this.repo.softDelete(id);
+    await this.removeFromSearchIndex(id);
+    await this.invalidateCache();
+  }
+
+  /**
+   * Hard-delete a course row from the database. Requires the caller to pass
+   * `purge=true` explicitly and have the admin permission.
+   *
+   * WARNING: This is irreversible and bypasses the soft-delete safety net.
+   * Use only when legally required (e.g. GDPR erasure after retention window).
+   */
+  async hardDelete(id: string): Promise<void> {
+    // findOne with withDeleted so we can purge already-soft-deleted courses.
+    const course = await this.repo.findOne({ where: { id }, withDeleted: true });
+    if (!course) {
+      throw new NotFoundException(`Course with id ${id} not found`);
+    }
+    await this.repo.delete(id);
+    await this.removeFromSearchIndex(id);
+    await this.invalidateCache();
+  }
+
+  /**
+   * @deprecated Use softDelete() instead. Retained for backward compatibility
+   * with callers that used `coursesService.delete(id)` before this change.
+   */
+  async delete(id: string): Promise<void> {
+    return this.softDelete(id);
+  }
+
+  /**
+   * Admin-only lookup that includes soft-deleted courses. Used by the purge
+   * endpoint so an already-soft-deleted course can still be hard-deleted.
+   */
+  async findOneAdmin(id: string): Promise<Course | null> {
+    return this.repo.findOne({ where: { id }, withDeleted: true });
+  }
+
+  /**
+   * Admin-only list that includes soft-deleted courses (unless explicitly
+   * filtered). Supports pagination, status, and instructorId filtering.
+   */
+  async findAllAdmin(options: {
+    page?: number;
+    limit?: number;
+    status?: string;
+    instructorId?: string;
+    includeDeleted?: boolean;
+  } = {}): Promise<{ items: Course[]; total: number; page: number; limit: number }> {
+    const { page = 1, limit = 20, status, instructorId, includeDeleted = false } = options;
+
+    const qb = this.repo.createQueryBuilder('course');
+
+    if (includeDeleted) {
+      qb.withDeleted();
+    }
+
+    if (status) {
+      qb.andWhere('course.status = :status', { status });
+    }
+
+    if (instructorId) {
+      qb.andWhere('course.instructorId = :instructorId', { instructorId });
+    }
+
+    qb.orderBy('course.createdAt', 'DESC')
+      .skip((page - 1) * limit)
+      .take(limit);
+
+    const [items, total] = await qb.getManyAndCount();
+    return { items, total, page, limit };
   }
 }

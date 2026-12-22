@@ -11,6 +11,7 @@ import {
   UsePipes,
   ValidationPipe,
   Request,
+  BadRequestException,
   ForbiddenException,
   NotFoundException,
   Req,
@@ -419,8 +420,8 @@ export class AdminUsersController {
 
   @Delete(':id')
   @Roles('admin')
-  @ApiOperation({ summary: 'Soft delete a user' })
-  @ApiResponse({ status: 200, description: 'User deleted successfully' })
+  @ApiOperation({ summary: 'Soft-delete a user (admin only). Sets deleted_at; the row is preserved.' })
+  @ApiResponse({ status: 200, description: 'User soft-deleted successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   @ApiResponse({ status: 403, description: 'Forbidden - admin role required' })
@@ -440,12 +441,53 @@ export class AdminUsersController {
       {
         resourceType: 'user',
         resourceId: id,
-        metadata: { affectedId: id },
+        metadata: { affectedId: id, operation: 'soft_delete' },
         ipAddress: req.ip,
         userAgent: req.headers?.['user-agent'],
       },
     );
 
     return result;
+  }
+
+  @Delete(':id/purge')
+  @Roles('admin')
+  @ApiOperation({
+    summary: 'Hard-delete a user permanently (admin only). Requires purge=true query param.',
+    description:
+      'Irreversible. Only for GDPR erasure after retention window. ' +
+      'Certificate records are preserved because the FK is SET NULL.',
+  })
+  @ApiResponse({ status: 200, description: 'User permanently deleted' })
+  @ApiResponse({ status: 400, description: 'purge=true query param is required' })
+  @ApiResponse({ status: 403, description: 'Forbidden - admin role required' })
+  @ApiResponse({ status: 404, description: 'User not found' })
+  async hardDeleteUser(
+    @Param('id') id: string,
+    @Query('purge') purge: string,
+    @Req() req: { user: { id: string }; ip: string; headers: Record<string, string> },
+  ) {
+    if (purge !== 'true') {
+      throw new BadRequestException(
+        'Hard-delete requires the purge=true query parameter to prevent accidental data loss.',
+      );
+    }
+
+    await this.usersService.hardDelete(id);
+
+    await this.auditService.log(
+      AuditAction.USER_DELETED,
+      req.user.id,
+      true,
+      {
+        resourceType: 'user',
+        resourceId: id,
+        metadata: { affectedId: id, operation: 'hard_delete' },
+        ipAddress: req.ip,
+        userAgent: req.headers?.['user-agent'],
+      },
+    );
+
+    return { success: true, deleted: 'hard' };
   }
 }
