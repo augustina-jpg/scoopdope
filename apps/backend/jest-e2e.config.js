@@ -3,7 +3,6 @@ module.exports = {
   testEnvironment: 'node',
   setupFiles: ['<rootDir>/test/setup/external-mocks.ts'],
   roots: ['<rootDir>/test'],
-  testRegex: '.e2e-spec.ts$',
   moduleFileExtensions: ['ts', 'js', 'json'],
   testPathIgnorePatterns: ['/node_modules/'],
   // @e2e tagged suites (e.g. rewards.e2e-spec.ts) run in the testnet CI job.

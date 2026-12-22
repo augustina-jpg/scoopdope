@@ -5,7 +5,8 @@ import { Progress } from '../progress/progress.entity';
 import { Lesson } from '../courses/lesson.entity';
 import { Course } from '../courses/course.entity';
 import { CourseInstructor } from '../courses/course-instructor.entity';
-import { VideoEvent } from './video-event.entity';
+import { CoursesModule } from '../courses/courses.module';
+import { VideoEvent } from '../analytics/video-event.entity';
 import { StudySession } from '../study-sessions/study-session.entity';
 import { InstructorAnalyticsService } from './instructor-analytics.service';
 import { InstructorAnalyticsController } from './instructor-analytics.controller';
@@ -21,6 +22,7 @@ import { InstructorAnalyticsController } from './instructor-analytics.controller
       VideoEvent,
       StudySession,
     ]),
+    CoursesModule,
   ],
   providers: [InstructorAnalyticsService],
   controllers: [InstructorAnalyticsController],

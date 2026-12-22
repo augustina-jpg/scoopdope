@@ -80,6 +80,6 @@ import { AnnouncementsModule } from '../announcements/announcements.module';
     InstructorAssignmentController,
     CourseImportController,
   ],
-  exports: [CoursesService, PrerequisitesService],
+  exports: [CoursesService, PrerequisitesService, InstructorAssignmentService],
 })
 export class CoursesModule {}
