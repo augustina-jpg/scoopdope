@@ -31,6 +31,12 @@ export const validationSchema = Joi.object({
       'any.invalid': 'JWT_SECRET must not be a default value. Run: openssl rand -hex 32',
     }),
 
+  // MFA — 32-byte AES-256 key, hex-encoded
+  MFA_ENCRYPTION_KEY: Joi.string()
+    .hex()
+    .length(64)
+    .when('NODE_ENV', { is: 'production', then: Joi.required(), otherwise: Joi.optional().allow('') }),
+
   // Redis
   REDIS_URL: Joi.string().uri().optional(),
   REDIS_HOST: Joi.string().optional(),

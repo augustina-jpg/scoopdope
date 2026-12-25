@@ -114,6 +114,30 @@ impl LiquidityPool {
         assert!(allowed_callers.contains(caller), "Caller not authorised");
     }
 
+    /// Notify the token contract that `amount` tokens are locked in the pool.
+    /// Best-effort: tokens that do not expose the circulating-supply hooks are
+    /// ignored so the pool keeps working with plain tokens.
+    fn notify_lock(env: &Env, token: &Address, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let client = token::Client::new(env, token);
+        if client.try_lock_tokens(&amount).is_ok() {
+            return;
+        }
+    }
+
+    /// Notify the token contract that `amount` tokens are released from the pool.
+    fn notify_unlock(env: &Env, token: &Address, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let client = token::Client::new(env, token);
+        if client.try_unlock_tokens(&amount).is_ok() {
+            return;
+        }
+    }
+
     pub fn extend_ttl(env: Env, threshold: u32, extend_to: u32) {
         let admin: Address = env
             .storage()
@@ -225,6 +249,9 @@ impl LiquidityPool {
             &amount_b,
         );
 
+        Self::notify_lock(&env, &state.token_a, amount_a);
+        Self::notify_lock(&env, &state.token_b, amount_b);
+
         let shares = if state.total_shares == 0 {
             amount_a + amount_b
         } else {
@@ -313,6 +340,9 @@ impl LiquidityPool {
             &amount_b,
         );
 
+        Self::notify_unlock(&env, &state.token_a, amount_a);
+        Self::notify_unlock(&env, &state.token_b, amount_b);
+
         (amount_a, amount_b)
     }
 
@@ -374,6 +404,10 @@ impl LiquidityPool {
             &trader,
             &amount_out,
         );
+
+        // The input token becomes pool-locked; the output token leaves the pool.
+        Self::notify_lock(&env, &token_in, amount_in);
+        Self::notify_unlock(&env, &token_out, amount_out);
 
         if a_to_b {
             state.reserve_a += amount_in;
