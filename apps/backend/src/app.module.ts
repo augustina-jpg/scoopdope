@@ -26,6 +26,7 @@ import { Job } from './jobs/job.entity';
 // ── Modules ─────────────────────────────────────────────────────────────────────
 
 import { UsersModule } from './users/users.module';
+import { UserErasureModule } from './users/user-erasure.module';
 import { AuthModule } from './auth/auth.module';
 import { CoursesModule } from './courses/courses.module';
 import { EnrollmentsModule } from './enrollments/enrollments.module';
@@ -142,6 +143,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
       inject: [ConfigService],
     }),
     UsersModule,
+    UserErasureModule,
     AuthModule,
     CoursesModule,
     EnrollmentsModule,
@@ -201,6 +203,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     GracefulShutdownService,
     ContractTtlService,
   ],
+  exports: [UserErasureModule],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {

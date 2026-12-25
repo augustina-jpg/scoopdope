@@ -7,11 +7,13 @@ import {
   ManyToMany,
   JoinTable,
   OneToMany,
+  Check,
 } from 'typeorm';
 import { Course } from '../courses/course.entity';
 import { BundleEnrollment } from './bundle-enrollment.entity';
 
 @Entity('bundles')
+@Check('"bundlePrice" > 0')
 export class Bundle {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -24,6 +26,9 @@ export class Bundle {
 
   @Column('decimal', { precision: 10, scale: 2, default: 0 })
   price: number;
+
+  @Column('decimal', { precision: 10, scale: 2, nullable: false })
+  bundlePrice: number;
 
   @Column('decimal', { precision: 10, scale: 2, nullable: true })
   discountPrice: number | null;
