@@ -20,6 +20,8 @@ pub enum DataKey {
     LastBuybackLedger,                  // u32
     TotalBuybackAmount,                 // i128
     BuybackReserve,                     // i128
+    BurnRateBps,                        // u32 (basis points, 10000 = 100%)
+    TotalBurned,                        // i128
 }
 
 // =============================================================================
@@ -67,6 +69,9 @@ const BUYBACK_TRIGGERED: Symbol = symbol_short!("trigger");
 const CONFIG_UPDATED: Symbol = symbol_short!("config_up");
 const BUYBACK_SCHEDULED: Symbol = symbol_short!("bb_sched");
 const BUYBACK_CANCELLED: Symbol = symbol_short!("bb_cncl");
+const TOKENS_BURNED: Symbol = symbol_short!("tokens_burned");
+const BURN_RATE_UPDATED: Symbol = symbol_short!("burn_rate");
+const BPS_DENOMINATOR: i128 = 10_000;
 
 // =============================================================================
 // Contract
@@ -127,6 +132,8 @@ impl BuybackContract {
         env.storage().instance().set(&DataKey::TotalBuybackAmount, &0_i128);
         env.storage().instance().set(&DataKey::BuybackReserve, &0_i128);
         env.storage().instance().set(&DataKey::LastBuybackLedger, &0_u32);
+        env.storage().instance().set(&DataKey::BurnRateBps, &1000_u32); // 10% default
+        env.storage().instance().set(&DataKey::TotalBurned, &0_i128);
     }
 
     // -------------------------------------------------------------------------
@@ -192,6 +199,60 @@ impl BuybackContract {
     /// The stored [`BuybackConfig`].
     pub fn get_config(env: Env) -> BuybackConfig {
         env.storage().instance().get(&DataKey::BuybackConfig).unwrap()
+    }
+
+    // -------------------------------------------------------------------------
+    // Burn rate governance
+    // -------------------------------------------------------------------------
+
+    /// Governance-only setter for the burn rate (basis points, 0..=10000).
+    pub fn set_burn_rate_bps(env: Env, governance: Address, burn_rate_bps: u32) {
+        governance.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(governance == stored_admin, "Only governance can set burn rate");
+        assert!(burn_rate_bps <= BPS_DENOMINATOR as u32, "Burn rate exceeds 10000 bps");
+
+        env.storage().instance().set(&DataKey::BurnRateBps, &burn_rate_bps);
+
+        env.events().publish(
+            (BURN_RATE_UPDATED, symbol_short!("governance")),
+            (burn_rate_bps, governance),
+        );
+    }
+
+    pub fn get_burn_rate_bps(env: Env) -> u32 {
+        env.storage().instance().get(&DataKey::BurnRateBps).unwrap_or(0)
+    }
+
+    pub fn get_total_burned(env: Env) -> i128 {
+        env.storage().instance().get(&DataKey::TotalBurned).unwrap_or(0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Burn on buyback
+    // -------------------------------------------------------------------------
+
+    /// Burns `amount` of purchased BST tokens instead of redistributing them.
+    /// Invokes the token contract's `burn` entry point and emits a
+    /// `tokens_burned` event with the amount and reason `buyback`.
+    pub fn burn_on_buyback(env: Env, amount: i128) -> i128 {
+        assert!(amount > 0, "Burn amount must be positive");
+        Self::burn_tokens(&env, amount, symbol_short!("buyback"))
+    }
+
+    /// Applies the configured burn rate to course-payment revenue expressed in
+    /// BST-equivalent units and burns that portion.
+    pub fn burn_from_course_payment(env: Env, revenue_bst_equivalent: i128) -> i128 {
+        assert!(revenue_bst_equivalent > 0, "Revenue must be positive");
+        let burn_rate_bps = Self::get_burn_rate_bps(env.clone());
+        if burn_rate_bps == 0 {
+            return 0;
+        }
+        let burn_amount = (revenue_bst_equivalent * burn_rate_bps as i128) / BPS_DENOMINATOR;
+        if burn_amount <= 0 {
+            return 0;
+        }
+        Self::burn_tokens(&env, burn_amount, symbol_short!("buyback"))
     }
 
     // -------------------------------------------------------------------------
@@ -434,6 +495,28 @@ impl BuybackContract {
     // Internal helpers
     // -------------------------------------------------------------------------
 
+    fn burn_tokens(env: &Env, amount: i128, reason: Symbol) -> i128 {
+        let token_contract: Address = env.storage().instance().get(&DataKey::TokenContract).unwrap();
+
+        // Invoke the token contract's burn(amount) entry point.
+        env.invoke_contract::<()>(
+            &token_contract,
+            &Symbol::new(env, "burn"),
+            soroban_sdk::vec![env, amount.into_val(env)],
+        );
+
+        let mut total_burned: i128 = env.storage().instance().get(&DataKey::TotalBurned).unwrap_or(0);
+        total_burned = total_burned.checked_add(amount).expect("arithmetic overflow");
+        env.storage().instance().set(&DataKey::TotalBurned, &total_burned);
+
+        env.events().publish(
+            (TOKENS_BURNED, symbol_short!("burned")),
+            (amount, reason),
+        );
+
+        amount
+    }
+
     fn get_bst_price(env: &Env) -> i128 {
         let oracle_contract: Address = env.storage().instance().get(&DataKey::OracleContract).unwrap();
         // This would call the oracle contract to get BST price
@@ -530,6 +613,15 @@ impl BuybackContract {
                 record.timestamp,
             ),
         );
+
+        // Apply the governance-configured burn rate to the purchased tokens.
+        let burn_rate_bps = Self::get_burn_rate_bps(env.clone());
+        if burn_rate_bps > 0 {
+            let burn_amount = (bst_to_buy * burn_rate_bps as i128) / BPS_DENOMINATOR;
+            if burn_amount > 0 {
+                Self::burn_tokens(&env, burn_amount, symbol_short!("buyback"));
+            }
+        }
     }
 
     fn emit_buyback_scheduled(

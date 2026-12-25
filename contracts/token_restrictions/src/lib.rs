@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
+    contract, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec,
 };
 
 /// Kind of configurable transfer limit.
@@ -112,6 +112,13 @@ impl TokenRestrictionsContract {
         );
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+
+        // Seed an empty caller whitelist; cross-contract callers must be
+        // explicitly authorised by the admin (or via governance).
+        let empty: Vec<Address> = Vec::new(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &empty);
 
         // Seed default runtime transfer limits.
         env.storage()
@@ -430,5 +437,103 @@ mod test {
         client.approve_vesting_exception(&admin, &vesting);
         let amount = DEFAULT_PER_TRANSFER_LIMIT * 5;
         client.check_transfer(&vesting, &recipient, &amount);
+    }
+
+    #[test]
+    fn caller_whitelist_initialized_empty() {
+        let (env, client, _admin) = setup();
+        let wl = client.get_caller_whitelist();
+        assert_eq!(wl.len(), 0);
+        let _ = env;
+    }
+
+    #[test]
+    fn admin_can_set_caller_whitelist() {
+        let (env, client, admin) = setup();
+        let allowed = Address::generate(&env);
+        let mut callers: Vec<Address> = Vec::new(&env);
+        callers.push_back(allowed.clone());
+        client.set_caller_whitelist(&admin, &callers);
+        let wl = client.get_caller_whitelist();
+        assert_eq!(wl.len(), 1);
+        assert!(wl.contains(&allowed));
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn apply_transfer_limit_rejects_unauthorized_caller() {
+        let (env, client, _admin) = setup();
+        let attacker = Address::generate(&env);
+        let account = Address::generate(&env);
+        client.apply_transfer_limit(&attacker, &account, &10);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn check_transfer_rejects_unauthorized_caller() {
+        let (env, client, _admin) = setup();
+        let attacker = Address::generate(&env);
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+        client.check_transfer(&attacker, &from, &to, &1);
+    }
+
+    #[test]
+    fn authorized_caller_can_apply_transfer_limit() {
+        let (env, client, admin) = setup();
+        let allowed = Address::generate(&env);
+        let mut callers: Vec<Address> = Vec::new(&env);
+        callers.push_back(allowed.clone());
+        client.set_caller_whitelist(&admin, &callers);
+        let account = Address::generate(&env);
+        client.apply_transfer_limit(&allowed, &account, &10);
+        assert_eq!(client.get_transfer_limit(&account), 10);
+    }
+
+    #[test]
+    fn authorized_caller_can_check_transfer() {
+        let (env, client, admin) = setup();
+        let allowed = Address::generate(&env);
+        let mut callers: Vec<Address> = Vec::new(&env);
+        callers.push_back(allowed.clone());
+        client.set_caller_whitelist(&admin, &callers);
+        let from = Address::generate(&env);
+        let to = Address::generate(&env);
+        assert!(client.check_transfer(&allowed, &from, &to, &1));
+    }
+
+    #[test]
+    #[should_panic(expected = "Only governance can update caller whitelist")]
+    fn update_caller_whitelist_rejects_non_governance() {
+        let (env, client, admin) = setup();
+        let governance = Address::generate(&env);
+        client.set_governance(&admin, &governance);
+        let attacker = Address::generate(&env);
+        let mut callers: Vec<Address> = Vec::new(&env);
+        callers.push_back(attacker.clone());
+        client.update_caller_whitelist(&attacker, &callers);
+    }
+
+    #[test]
+    fn governance_can_update_caller_whitelist() {
+        let (env, client, admin) = setup();
+        let governance = Address::generate(&env);
+        client.set_governance(&admin, &governance);
+        let allowed = Address::generate(&env);
+        let mut callers: Vec<Address> = Vec::new(&env);
+        callers.push_back(allowed.clone());
+        client.update_caller_whitelist(&governance, &callers);
+        let wl = client.get_caller_whitelist();
+        assert_eq!(wl.len(), 1);
+        assert!(wl.contains(&allowed));
+    }
+
+    #[test]
+    #[should_panic(expected = "Only admin can set caller whitelist")]
+    fn set_caller_whitelist_rejects_non_admin() {
+        let (env, client, _admin) = setup();
+        let non_admin = Address::generate(&env);
+        let callers: Vec<Address> = Vec::new(&env);
+        client.set_caller_whitelist(&non_admin, &callers);
     }
 }

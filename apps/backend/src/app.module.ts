@@ -1,4 +1,11 @@
-import { Module, MiddlewareConsumer, NestModule, OnApplicationShutdown, Injectable } from '@nestjs/common';
+import {
+  Module,
+  MiddlewareConsumer,
+  NestModule,
+  OnApplicationShutdown,
+  OnApplicationBootstrap,
+  Injectable,
+} from '@nestjs/common';
 import { TypeOrmModule, InjectDataSource } from '@nestjs/typeorm';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { CacheModule } from '@nestjs/cache-manager';
@@ -73,6 +80,29 @@ const BODY_SIZE_LIMIT = '1mb';
 
 // Bounded shutdown timeout so the process cannot hang indefinitely.
 const SHUTDOWN_TIMEOUT_MS = 10_000;
+
+// Minimum length (in characters) required for the JWT signing secret.
+const JWT_SECRET_MIN_LENGTH = 32;
+
+// Known weak/default placeholders that must never be used in any environment.
+const WEAK_JWT_SECRETS = new Set(['changeme', 'secret', 'jwt_secret', 'default']);
+
+export const JWT_SECRET_ERROR_MESSAGE =
+  'JWT_SECRET must be at least 32 characters and not a default value. Run: openssl rand -hex 32';
+
+/**
+ * Validates that the configured JWT secret is strong enough to be used.
+ * Throws an Error describing how to generate a strong secret otherwise.
+ */
+export function assertStrongJwtSecret(jwtSecret: string | undefined | null): void {
+  if (
+    !jwtSecret ||
+    jwtSecret.trim().length < JWT_SECRET_MIN_LENGTH ||
+    WEAK_JWT_SECRETS.has(jwtSecret.trim().toLowerCase())
+  ) {
+    throw new Error(JWT_SECRET_ERROR_MESSAGE);
+  }
+}
 
 @Injectable()
 export class GracefulShutdownService implements OnApplicationShutdown {
@@ -205,7 +235,13 @@ export class GracefulShutdownService implements OnApplicationShutdown {
   ],
   exports: [UserErasureModule],
 })
-export class AppModule implements NestModule {
+export class AppModule implements NestModule, OnApplicationBootstrap {
+  constructor(private readonly configService: ConfigService) {}
+
+  onApplicationBootstrap(): void {
+    assertStrongJwtSecret(this.configService.get<string>('JWT_SECRET'));
+  }
+
   configure(consumer: MiddlewareConsumer) {
     consumer
       .apply(

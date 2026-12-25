@@ -19,6 +19,78 @@ import { AnnouncementsService } from './announcements.service';
 import { CreateAnnouncementDto } from './dto/create-announcement.dto';
 import { AnnouncementQueryDto } from './dto/announcement-query.dto';
 
+@ApiTags('announcements')
+@Controller('v1/announcements')
+export class AnnouncementReadsController {
+  constructor(private readonly service: AnnouncementsService) {}
+
+  /**
+   * Mark an announcement as read for the authenticated user (idempotent).
+   * Called automatically when the announcement is viewed or its notification is opened.
+   */
+  @Post(':id/read')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Mark an announcement as read for the current user (idempotent)' })
+  @ApiResponse({
+    status: 200,
+    description: 'Read receipt recorded',
+    schema: {
+      example: {
+        announcementId: '550e8400-e29b-41d4-a716-446655440000',
+        userId: '550e8400-e29b-41d4-a716-446655440002',
+        readAt: '2024-01-15T10:05:00Z',
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 404, description: 'Announcement not found' })
+  markRead(@Request() req: { user: { id: string } }, @Param('id') id: string) {
+    return this.service.markRead(id, req.user.id);
+  }
+}
+
+@ApiTags('admin / announcements')
+@Controller('v1/admin/announcements')
+export class AdminAnnouncementsController {
+  constructor(private readonly service: AnnouncementsService) {}
+
+  /**
+   * Read-receipt statistics for an announcement (admin only)
+   */
+  @Get(':id/stats')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('admin')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Get read-receipt statistics for an announcement (admin only)' })
+  @ApiResponse({
+    status: 200,
+    description: 'Returns read rate and the list of users who have not yet read the announcement',
+    schema: {
+      example: {
+        total_recipients: 100,
+        read_count: 42,
+        unread_count: 58,
+        read_rate_percent: 42,
+        unread_users: [
+          {
+            id: '550e8400-e29b-41d4-a716-446655440002',
+            email: 'user@example.com',
+            username: 'user',
+          },
+        ],
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden - admin only' })
+  @ApiResponse({ status: 404, description: 'Announcement not found' })
+  getStats(@Param('id') id: string) {
+    return this.service.getReadStats(id);
+  }
+}
+
 @ApiTags('courses / announcements')
 @Controller('v1/courses/:courseId/announcements')
 export class AnnouncementsController {
@@ -142,8 +214,8 @@ export class AnnouncementsController {
   @ApiResponse({ status: 404, description: 'Announcement not found' })
   @ApiResponse({ status: 429, description: 'Too many requests' })
   @ApiResponse({ status: 500, description: 'Internal server error' })
-  async findOne(@Param('id') id: string) {
-    return this.service.findOne(id);
+  async findOne(@Request() req: { user?: { id: string } }, @Param('id') id: string) {
+    return this.service.findOne(id, req.user?.id);
   }
 
   /**

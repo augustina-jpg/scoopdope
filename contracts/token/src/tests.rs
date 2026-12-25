@@ -183,6 +183,44 @@ fn test_transfer_preserves_supply_invariant() {
 }
 
 #[test]
+fn test_total_burned_all_time_tracks_burn_and_burn_from() {
+    let (env, admin, client) = setup();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    client.mint_reward(&admin, &owner, &1_000);
+    assert_eq!(client.total_burned_all_time(), 0);
+
+    client.burn(&owner, &100);
+    assert_eq!(client.total_burned_all_time(), 100);
+    assert_eq!(client.total_supply(), 900);
+    assert_supply_matches_balances(&env, &client);
+
+    client.approve(&owner, &spender, &500);
+    client.burn_from(&spender, &owner, &250);
+    assert_eq!(client.total_burned_all_time(), 350);
+    assert_eq!(client.total_supply(), 650);
+    assert_eq!(client.balance(&owner), 650);
+    assert_supply_matches_balances(&env, &client);
+
+    client.burn(&owner, &50);
+    assert_eq!(client.total_burned_all_time(), 400);
+    assert_eq!(client.total_supply(), 600);
+    assert_supply_matches_balances(&env, &client);
+}
+
+#[test]
+fn test_total_burned_all_time_unchanged_by_mint_and_transfer() {
+    let (env, admin, client) = setup();
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.mint_reward(&admin, &from, &500);
+    client.transfer(&from, &to, &200);
+    assert_eq!(client.total_burned_all_time(), 0);
+    assert_eq!(client.total_supply(), 500);
+    assert_supply_matches_balances(&env, &client);
+}
+
+#[test]
 #[should_panic(expected = "invariant violated")]
 fn test_invariant_helper_panics_on_supply_divergence() {
     let (env, admin, client) = setup();
