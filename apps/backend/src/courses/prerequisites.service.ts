@@ -21,9 +21,21 @@ export class PrerequisitesService {
     private courseRepo: Repository<Course>,
   ) {}
 
-  async addPrerequisite(courseId: string, prerequisiteId: string): Promise<CoursePrerequisite> {
+  async addPrerequisite(
+    courseId: string,
+    prerequisiteId: string,
+    requiredPct = 100,
+  ): Promise<CoursePrerequisite> {
     if (courseId === prerequisiteId) {
       throw new BadRequestException('A course cannot be its own prerequisite');
+    }
+    if (
+      typeof requiredPct !== 'number' ||
+      !Number.isFinite(requiredPct) ||
+      requiredPct < 0 ||
+      requiredPct > 100
+    ) {
+      throw new BadRequestException('requiredPct must be between 0 and 100');
     }
     const [course, prereq] = await Promise.all([
       this.courseRepo.findOne({ where: { id: courseId, isDeleted: false } }),
@@ -39,7 +51,9 @@ export class PrerequisitesService {
       );
     }
 
-    return this.prereqRepo.save(this.prereqRepo.create({ courseId, prerequisiteId }));
+    return this.prereqRepo.save(
+      this.prereqRepo.create({ courseId, prerequisiteId, requiredPct }),
+    );
   }
 
   /**
@@ -156,16 +170,41 @@ export class PrerequisitesService {
     return chain;
   }
 
-  /** Validate that a user has completed all prerequisites for a course */
+  /** Validate that a user has completed enough prerequisites for a course */
   async validatePrerequisites(
     userId: string,
     courseId: string,
     adminOverride = false,
-  ): Promise<{ satisfied: boolean; missing: string[] }> {
-    if (adminOverride) return { satisfied: true, missing: [] };
+  ): Promise<{
+    satisfied: boolean;
+    missing: string[];
+    completedCount: number;
+    totalCount: number;
+    requiredPct: number;
+    percentage: number;
+  }> {
+    if (adminOverride) {
+      return {
+        satisfied: true,
+        missing: [],
+        completedCount: 0,
+        totalCount: 0,
+        requiredPct: 100,
+        percentage: 100,
+      };
+    }
 
     const prereqs = await this.prereqRepo.find({ where: { courseId } });
-    if (!prereqs.length) return { satisfied: true, missing: [] };
+    if (!prereqs.length) {
+      return {
+        satisfied: true,
+        missing: [],
+        completedCount: 0,
+        totalCount: 0,
+        requiredPct: 100,
+        percentage: 100,
+      };
+    }
 
     const completedEnrollments = await this.enrollmentRepo.find({
       where: { userId },
@@ -176,11 +215,25 @@ export class PrerequisitesService {
       completedEnrollments.filter((e) => e.completedAt).map((e) => e.courseId),
     );
 
+    const totalCount = prereqs.length;
+    const completedCount = prereqs.filter((p) =>
+      completedCourseIds.has(p.prerequisiteId),
+    ).length;
+    const percentage = totalCount ? Math.floor((completedCount / totalCount) * 100) : 100;
+    const requiredPct = prereqs[0]?.requiredPct ?? 100;
+
     const missing = prereqs
       .filter((p) => !completedCourseIds.has(p.prerequisiteId))
       .map((p) => p.prerequisiteId);
 
-    return { satisfied: missing.length === 0, missing };
+    return {
+      satisfied: percentage >= requiredPct,
+      missing,
+      completedCount,
+      totalCount,
+      requiredPct,
+      percentage,
+    };
   }
 
   /** Returns the prerequisite courses the user has not completed, with titles */
@@ -205,7 +258,8 @@ export class PrerequisitesService {
 
   /** Throws if prerequisites are not met (used by enrollment) */
   async enforcePrerequisites(userId: string, courseId: string, adminOverride = false): Promise<void> {
-    const { satisfied, missing } = await this.validatePrerequisites(userId, courseId, adminOverride);
+    const { satisfied, missing, completedCount, totalCount, requiredPct } =
+      await this.validatePrerequisites(userId, courseId, adminOverride);
     if (satisfied) return;
 
     const missingCourses = await this.courseRepo.find({
@@ -215,7 +269,10 @@ export class PrerequisitesService {
     const titleMap = new Map(missingCourses.map((c) => [c.id, c.title]));
 
     throw new UnprocessableEntityException({
-      message: 'Prerequisites not completed',
+      message: `Completed ${completedCount}/${totalCount} prerequisites (need ${requiredPct}%)`,
+      completedCount,
+      totalCount,
+      requiredPct,
       missingPrerequisites: missing.map((id) => ({
         courseId: id,
         title: titleMap.get(id) ?? null,
@@ -230,7 +287,15 @@ export class PrerequisitesService {
       relations: ['prerequisite'],
     });
 
-    if (!prereqs.length) return { allSatisfied: true, prerequisites: [] };
+    if (!prereqs.length) {
+      return {
+        allSatisfied: true,
+        completedCount: 0,
+        totalCount: 0,
+        requiredPct: 100,
+        prerequisites: [],
+      };
+    }
 
     const enrollments = await this.enrollmentRepo.find({
       where: { userId },
@@ -246,17 +311,25 @@ export class PrerequisitesService {
         title: p.prerequisite.title,
         completed: !!enrollment?.completedAt,
         enrolled: !!enrollment,
+        requiredPct: p.requiredPct ?? 100,
       };
     });
 
+    const totalCount = prerequisites.length;
+    const completedCount = prerequisites.filter((p) => p.completed).length;
+    const percentage = totalCount ? Math.floor((completedCount / totalCount) * 100) : 100;
+    const requiredPct = prereqs[0]?.requiredPct ?? 100;
+
     return {
-      allSatisfied: prerequisites.every((p) => p.completed),
+      allSatisfied: percentage >= requiredPct,
+      completedCount,
+      totalCount,
+      requiredPct,
       prerequisites,
     };
   }
 }
 
-<<<<<<< NEW FILE: apps/backend/src/courses/prerequisites.service.spec.ts
 import { BadRequestException, UnprocessableEntityException } from '@nestjs/common';
 import { PrerequisitesService } from './prerequisites.service';
 
