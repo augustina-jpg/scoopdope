@@ -31,9 +31,10 @@ export default function BundleDetailPage({ params }: { params: { id: string } })
   const handlePurchase = async () => {
     setIsPurchasing(true);
     try {
-      await api.post(`/bundles/${params.id}/purchase`);
+      await api.post('/payments/bundle', { bundleId: params.id });
+      const enrolledCount = bundle.courses.length;
       toast.success(`Successfully purchased ${bundle.title}!`);
-      router.push('/dashboard');
+      router.push(`/bundles/${params.id}/confirmation?enrolled=${enrolledCount}`);
     } catch (err: any) {
       toast.error(err.response?.data?.message || 'Failed to purchase bundle');
     } finally {
@@ -50,8 +51,13 @@ export default function BundleDetailPage({ params }: { params: { id: string } })
   }
 
   const totalCourses = bundle.courses.length;
-  const savings = bundle.discountPrice 
-    ? Math.round(((bundle.price - bundle.discountPrice) / bundle.price) * 100)
+  const individualTotal = bundle.courses.reduce(
+    (sum: number, course: any) => sum + (Number(course.price) || 0),
+    0
+  );
+  const bundlePrice = Number(bundle.bundlePrice ?? bundle.discountPrice ?? bundle.price) || 0;
+  const savings = individualTotal > 0 && bundlePrice < individualTotal
+    ? Math.round(((individualTotal - bundlePrice) / individualTotal) * 100)
     : 0;
 
   return (
@@ -96,7 +102,14 @@ export default function BundleDetailPage({ params }: { params: { id: string } })
                         </div>
                       </div>
                     </div>
-                    <CheckCircle2 className="w-5 h-5 text-green-500" />
+                    <div className="flex items-center space-x-3">
+                      {course.price != null && (
+                        <span className="text-sm text-gray-400 line-through">
+                          {course.price} BST
+                        </span>
+                      )}
+                      <CheckCircle2 className="w-5 h-5 text-green-500" />
+                    </div>
                   </Card>
                 ))}
               </div>
@@ -109,23 +122,22 @@ export default function BundleDetailPage({ params }: { params: { id: string } })
               <div className="space-y-6">
                 <div>
                   <p className="text-sm text-gray-500 dark:text-gray-400 font-medium mb-1">Bundle Price</p>
-                  {bundle.discountPrice ? (
-                    <div className="space-y-1">
-                      <div className="flex items-center space-x-2">
-                        <span className="text-4xl font-black text-gray-900 dark:text-white">{bundle.discountPrice}</span>
-                        <span className="text-lg font-bold text-gray-500">BST</span>
-                      </div>
-                      <div className="flex items-center space-x-2 text-sm">
-                        <span className="text-gray-400 line-through">{bundle.price} BST</span>
-                        <span className="text-green-600 font-bold">You save {bundle.price - bundle.discountPrice} BST</span>
-                      </div>
-                    </div>
-                  ) : (
+                  <div className="space-y-1">
                     <div className="flex items-center space-x-2">
-                      <span className="text-4xl font-black text-gray-900 dark:text-white">{bundle.price}</span>
+                      <span className="text-4xl font-black text-gray-900 dark:text-white">{bundlePrice}</span>
                       <span className="text-lg font-bold text-gray-500">BST</span>
                     </div>
-                  )}
+                    {individualTotal > 0 && (
+                      <div className="flex items-center space-x-2 text-sm">
+                        <span className="text-gray-400 line-through">{individualTotal} BST</span>
+                        {savings > 0 && (
+                          <span className="text-green-600 font-bold">
+                            You save {individualTotal - bundlePrice} BST ({savings}%)
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 <div className="space-y-4">

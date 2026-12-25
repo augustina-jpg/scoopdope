@@ -64,6 +64,29 @@ function countSuccessfulResponses(result) {
   return 0;
 }
 
+const successfulResponses = countSuccessfulResponses(current);
+
+if (successfulResponses <= 0) {
+  console.error(
+    'ERROR: Current performance results contain no successful (200) responses. ' +
+    'This usually indicates the load tests targeted the wrong API path (e.g. missing /api/v1 prefix). ' +
+    'Refusing to compare or update the baseline.'
+  );
+  process.exit(1);
+}
+
+// Scenarios that carry extra Stellar-specific metrics (queue depth, error rate)
+// in addition to latency. These fields are surfaced in the comparison output.
+const STELLAR_SCENARIOS = ['course-completion'];
+
+function pickNumber(...values) {
+  for (const value of values) {
+    if (typeof value === 'number' && isFinite(value)) {
+      return value;
+    }
+  }
+  return null;
+}
 // Normalize a results document into a flat map of scenario -> { p95, ... }.
 // Supports both a flat `metrics` object and a `scenarios` object where each
 // scenario carries its own metrics (e.g. { scenarios: { browse: { p95: 123 } } }).
@@ -78,10 +101,28 @@ function extractScenarios(result) {
     Object.keys(result.scenarios).forEach(name => {
       const scenario = result.scenarios[name] || {};
       const metrics = scenario.metrics || scenario;
-      scenarios[name] = {
+      const entry = {
         p95: typeof metrics.p95 === 'number' ? metrics.p95 : null,
         metrics,
       };
+
+      if (STELLAR_SCENARIOS.includes(name)) {
+        entry.queue_depth = pickNumber(
+          metrics.stellar_queue_depth,
+          metrics.queue_depth,
+          metrics.max_queue_depth,
+          scenario.stellar_queue_depth,
+          scenario.queue_depth
+        );
+        entry.error_rate = pickNumber(
+          metrics.error_rate,
+          metrics.errorRate,
+          scenario.error_rate,
+          scenario.errorRate
+        );
+      }
+
+      scenarios[name] = entry;
     });
   }
 
@@ -96,6 +137,37 @@ function extractScenarios(result) {
         };
       }
     });
+  }
+
+  // Top-level Stellar queue-depth / error-rate fields for the course-completion
+  // scenario (e.g. emitted by scripts/load-tests/course-completion.js).
+  if (!scenarios['course-completion']) {
+    const queueDepth = pickNumber(
+      result.stellar_queue_depth,
+      result.queue_depth,
+      result.max_queue_depth
+    );
+    const errorRate = pickNumber(result.error_rate, result.errorRate);
+    if (queueDepth !== null || errorRate !== null) {
+      scenarios['course-completion'] = {
+        p95: null,
+        metrics: {},
+        queue_depth: queueDepth,
+        error_rate: errorRate,
+      };
+    }
+  } else if (STELLAR_SCENARIOS.includes('course-completion')) {
+    const entry = scenarios['course-completion'];
+    if (entry.queue_depth === null || entry.queue_depth === undefined) {
+      entry.queue_depth = pickNumber(
+        result.stellar_queue_depth,
+        result.queue_depth,
+        result.max_queue_depth
+      );
+    }
+    if (entry.error_rate === null || entry.error_rate === undefined) {
+      entry.error_rate = pickNumber(result.error_rate, result.errorRate);
+    }
   }
 
   return scenarios;
@@ -439,17 +511,68 @@ Object.keys(currentScenarios).forEach(name => {
     ? currentP95 > baselineP95 * (1 + REGRESSION_THRESHOLD)
     : false;
 
-  comparison.scenarios[name] = {
+  const scenarioEntry = {
     baseline_p95: baselineP95,
     current_p95: currentP95,
     change_percent: changePercent,
     regressed,
   };
 
-  if (regressed) {
+  // Include Stellar queue-depth and error-rate metrics for stellar scenarios.
+  if (STELLAR_SCENARIOS.includes(name)) {
+    const currentQueueDepth = currentScenarios[name].queue_depth;
+    const baselineQueueDepth = baselineScenarios[name] ? baselineScenarios[name].queue_depth : null;
+    const currentErrorRate = currentScenarios[name].error_rate;
+    const baselineErrorRate = baselineScenarios[name] ? baselineScenarios[name].error_rate : null;
+
+    scenarioEntry.baseline_queue_depth = baselineQueueDepth ?? null;
+    scenarioEntry.current_queue_depth = currentQueueDepth ?? null;
+    scenarioEntry.baseline_error_rate = baselineErrorRate ?? null;
+    scenarioEntry.current_error_rate = currentErrorRate ?? null;
+
+    // Flag a regression when the error rate exceeds the 1% acceptance threshold
+    // or grows beyond the regression threshold relative to baseline.
+    const errorRateRegressed =
+      typeof currentErrorRate === 'number' &&
+      (currentErrorRate > 0.01 ||
+        (typeof baselineErrorRate === 'number' &&
+          baselineErrorRate > 0 &&
+          currentErrorRate > baselineErrorRate * (1 + REGRESSION_THRESHOLD)));
+
+    if (errorRateRegressed && !regressed) {
+      scenarioEntry.regressed = true;
+    }
+  }
+
+  comparison.scenarios[name] = scenarioEntry;
+
+  if (scenarioEntry.regressed) {
     comparison.regressions.push(name);
   }
 });
+
+function formatMs(value) {
+  return typeof value === 'number' ? `${value.toFixed(2)} ms` : 'n/a';
+}
+
+function formatPercent(value) {
+  if (typeof value !== 'number' || !isFinite(value)) {
+    return 'n/a';
+  }
+  const sign = value > 0 ? '+' : '';
+  return `${sign}${value.toFixed(2)}%`;
+}
+
+function formatRate(value) {
+  if (typeof value !== 'number' || !isFinite(value)) {
+    return 'n/a';
+  }
+  return `${(value * 100).toFixed(2)}%`;
+}
+
+function formatCount(value) {
+  return typeof value === 'number' && isFinite(value) ? String(value) : 'n/a';
+}
 
 function buildMarkdown(comparison) {
   const lines = [];
@@ -471,6 +594,23 @@ function buildMarkdown(comparison) {
         `| ${name} | ${formatMs(s.baseline_p95)} | ${formatMs(s.current_p95)} | ${formatPercent(s.change_percent)} | ${status} |`
       );
     });
+
+    // Stellar-specific metrics (queue depth, error rate) for course-completion.
+    const stellarNames = scenarioNames.filter(name => STELLAR_SCENARIOS.includes(name));
+    if (stellarNames.length > 0) {
+      lines.push('');
+      lines.push('### Stellar Transaction Metrics');
+      lines.push('');
+      lines.push('| Scenario | Baseline queue depth | Current queue depth | Baseline error rate | Current error rate |');
+      lines.push('| --- | --- | --- | --- | --- |');
+      stellarNames.forEach(name => {
+        const s = comparison.scenarios[name];
+        lines.push(
+          `| ${name} | ${formatCount(s.baseline_queue_depth)} | ${formatCount(s.current_queue_depth)} | ` +
+          `${formatRate(s.baseline_error_rate)} | ${formatRate(s.current_error_rate)} |`
+        );
+      });
+    }
   }
 
   lines.push('');

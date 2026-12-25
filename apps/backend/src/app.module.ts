@@ -33,11 +33,13 @@ import { Job } from './jobs/job.entity';
 // ── Modules ─────────────────────────────────────────────────────────────────────
 
 import { UsersModule } from './users/users.module';
+import { UserErasureModule } from './users/user-erasure.module';
 import { AuthModule } from './auth/auth.module';
 import { CoursesModule } from './courses/courses.module';
 import { EnrollmentsModule } from './enrollments/enrollments.module';
 import { CertificatesModule } from './certificates/certificates.module';
 import { ApiVersionModule } from './common/versioning';
+import { ChangelogModule } from './changelog/changelog.module';
 import { PayoutsModule } from './payouts/payouts.module';
 import { InstructorApplicationsModule } from './instructor-applications/instructor-applications.module';
 import { AssignmentsModule } from './assignments/assignments.module';
@@ -171,6 +173,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
       inject: [ConfigService],
     }),
     UsersModule,
+    UserErasureModule,
     AuthModule,
     CoursesModule,
     EnrollmentsModule,
@@ -215,6 +218,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     ApiVersionModule,
     MonitoringModule,
     ApiDocsModule,
+    ChangelogModule,
   ],
   providers: [
     {
@@ -229,6 +233,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     GracefulShutdownService,
     ContractTtlService,
   ],
+  exports: [UserErasureModule],
 })
 export class AppModule implements NestModule, OnApplicationBootstrap {
   constructor(private readonly configService: ConfigService) {}

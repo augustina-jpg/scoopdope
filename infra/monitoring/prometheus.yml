@@ -24,7 +24,7 @@ scrape_configs:
       credentials_file: '/etc/prometheus/metrics-token'
     metric_relabel_configs:
       - source_labels: [__name__]
-        regex: '(http_requests_total|http_request_duration_seconds_.*|enrollments_total|credentials_issued_total|active_sessions|courses_completed_total|recommendations_served_total|credential_issued_total|bst_minted_total|cache_.*|stellar_rpc_latency_.*|health_check_.*|app_.*|process_.*|nodejs_.*)'
+        regex: '(http_requests_total|http_request_duration_seconds_.*|enrollments_total|credentials_issued_total|active_sessions|courses_completed_total|recommendations_served_total|credential_issued_total|bst_minted_total|cache_.*|stellar_rpc_latency_.*|health_check_.*|db_pool_waiting_count|app_.*|process_.*|nodejs_.*)'
         action: keep
 
   - job_name: 'scoopdope-health'
@@ -44,3 +44,4 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:9090']
     scrape_interval: 30s
+</content>
