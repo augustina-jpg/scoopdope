@@ -24,7 +24,7 @@ scrape_configs:
       credentials_file: '/etc/prometheus/metrics-token'
     metric_relabel_configs:
       - source_labels: [__name__]
-        regex: '(http_requests_total|http_request_duration_seconds_.*|enrollments_total|credentials_issued_total|active_sessions|courses_completed_total|recommendations_served_total|credential_issued_total|bst_minted_total|cache_.*|stellar_rpc_latency_.*|health_check_.*|app_.*|process_.*|nodejs_.*)'
+        regex: '(http_requests_total|http_request_duration_seconds_.*|enrollments_total|credentials_issued_total|active_sessions|courses_completed_total|recommendations_served_total|credential_issued_total|bst_minted_total|cache_.*|stellar_rpc_latency_.*|stellar_rpc_timeouts_total|stellar_transactions_.*|stellar_rpc_up|health_check_.*|app_.*|process_.*|nodejs_.*)'
         action: keep
 
   - job_name: 'scoopdope-health'
@@ -39,6 +39,19 @@ scrape_configs:
       - targets: ['host.docker.internal:3000']
     metrics_path: '/health/version'
     scrape_interval: 60s
+
+  # Blackbox probe of the Soroban RPC endpoint. `up` and `probe_success`
+  # both drop to 0 for this job when the RPC node is unreachable, which
+  # drives the StellarSorobanRpcUnreachable alert (#1542).
+  - job_name: 'stellar-soroban-rpc'
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+      target: ['https://soroban-testnet.stellar.org']
+    static_configs:
+      - targets: ['blackbox-exporter:9115']
+    scrape_interval: 30s
+    scrape_timeout: 10s
 
   - job_name: 'prometheus'
     static_configs:

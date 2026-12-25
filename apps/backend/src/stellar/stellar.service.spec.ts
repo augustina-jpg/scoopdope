@@ -46,6 +46,9 @@ describe('StellarService', () => {
   let mockMetrics: {
     observeStellarRpcLatency: jest.Mock;
     incrementStellarRpcTimeout: jest.Mock;
+    incrementStellarTransaction: jest.Mock;
+    incrementStellarTransactionFailure: jest.Mock;
+    setStellarRpcUp: jest.Mock;
   };
 
   beforeEach(() => {
@@ -68,6 +71,9 @@ describe('StellarService', () => {
     mockMetrics = {
       observeStellarRpcLatency: jest.fn(),
       incrementStellarRpcTimeout: jest.fn(),
+      incrementStellarTransaction: jest.fn(),
+      incrementStellarTransactionFailure: jest.fn(),
+      setStellarRpcUp: jest.fn(),
     };
 
     (Horizon.Server as jest.Mock).mockImplementation(() => mockServer);
@@ -130,6 +136,8 @@ describe('StellarService', () => {
 
     expect(result).toBe('FAKE_HASH');
     expect(mockServer.loadAccount).toHaveBeenCalledWith('GISSUER');
+    expect(mockMetrics.incrementStellarTransaction).toHaveBeenCalledWith('issue_credential');
+    expect(mockMetrics.incrementStellarTransactionFailure).not.toHaveBeenCalled();
     expect(TransactionBuilder).toHaveBeenCalledWith(issuerAccount, {
       fee: 100,
       networkPassphrase: 'TESTNET',
@@ -195,6 +203,9 @@ describe('StellarService', () => {
       );
 
       await expect(service.issueCredential('GDEST', 'course-1')).rejects.toThrow();
+      expect(mockMetrics.incrementStellarTransactionFailure).toHaveBeenCalledWith(
+        'issue_credential'
+      );
     });
 
     it('handles op_already_exists error (idempotency)', async () => {
