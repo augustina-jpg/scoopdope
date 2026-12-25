@@ -468,6 +468,48 @@ export class CoursesController {
     return { created: created.length, failed: errors.length, errors };
   }
 
+  @Post(':id/clone')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('admin', 'instructor')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Clone an existing course as a new draft',
+    description:
+      'Creates a deep copy of the course structure (modules, lessons, quizzes, attachments) as a new draft course. Enrollments, reviews, and analytics are not copied. The clone title is prefixed with "Copy of ".',
+  })
+  @ApiResponse({
+    status: 201,
+    description: 'Course cloned successfully; returns the new draft course ID',
+    schema: {
+      example: {
+        id: 'uuid',
+        title: 'Copy of Intro to Stellar',
+        status: 'draft',
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden - insufficient permissions' })
+  @ApiResponse({ status: 404, description: 'Course not found' })
+  async clone(
+    @Param('id') id: string,
+    @Request() req: { user?: { id: string; role: string } },
+  ) {
+    const cloned = await this.coursesService.clone(id, req.user);
+    await this.auditService.log({
+      userId: req.user?.id,
+      action: AuditAction.COURSE_CREATE,
+      entityType: 'course',
+      entityId: cloned?.id,
+      metadata: { title: cloned?.title, clonedFromId: id },
+    });
+    return {
+      id: cloned?.id,
+      title: cloned?.title,
+      status: cloned?.status ?? CourseStatus.DRAFT,
+    };
+  }
+
   @Post(':id/variants')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin', 'instructor')
