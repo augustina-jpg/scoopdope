@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-soroban-sdk = { version = "21.7", features = ["alloc"] }
+soroban-sdk = { version = "30.0", features = ["alloc"] }
 
 [dev-dependencies]
-soroban-sdk = { version = "21.7", features = ["testutils"] }
+soroban-sdk = { version = "30.0", features = ["testutils"] }
 
 [lib]
 crate-type = ["cdylib"]
