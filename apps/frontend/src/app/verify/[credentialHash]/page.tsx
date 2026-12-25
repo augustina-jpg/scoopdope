@@ -2,9 +2,34 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { getCertificate } from '@/lib/stellar/certificate';
 import VerifyActions from './VerifyActions';
+import VerifyCredentialClient from './VerifyCredentialClient';
+
+const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+
+const SITE_URL =
+  process.env.NEXT_PUBLIC_SITE_URL || 'https://scoopdope.com';
+
+interface CredentialMetadataData {
+  learnerName: string;
+  courseName: string;
+  issueDate: string;
+}
 
 interface VerifyPageProps {
   params: Promise<{ credentialHash: string }>;
+}
+
+function formatMetadataDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return date.toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
 }
 
 function formatDate(value: string | number | Date): string {
@@ -24,6 +49,87 @@ export async function generateMetadata({
   params,
 }: VerifyPageProps): Promise<Metadata> {
   const { credentialHash } = await params;
+  const fallbackTitle = 'Certificate Verification';
+  const fallbackDescription =
+    'Verify the authenticity of an on-chain credential issued on scoopdope.';
+
+  if (!credentialHash) {
+    return {
+      title: fallbackTitle,
+      description: fallbackDescription,
+      openGraph: {
+        title: fallbackTitle,
+        description: fallbackDescription,
+        type: 'website',
+        url: `${SITE_URL}/verify`,
+      },
+      twitter: {
+        card: 'summary_large_image',
+        title: fallbackTitle,
+        description: fallbackDescription,
+      },
+    };
+  }
+
+  let data: CredentialMetadataData | null = null;
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/v1/credentials/verify/${encodeURIComponent(
+        credentialHash,
+      )}`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      },
+    );
+    if (response.ok) {
+      data = (await response.json()) as CredentialMetadataData;
+    }
+  } catch {
+    data = null;
+  }
+
+  if (data?.courseName || data?.learnerName) {
+    const title = data?.courseName
+      ? `Certificate: ${data.courseName}`
+      : fallbackTitle;
+    const description = data?.learnerName
+      ? `Issued to ${data.learnerName}${
+          data.issueDate ? ` on ${formatMetadataDate(data.issueDate)}` : ''
+        }`
+      : fallbackDescription;
+    const imageUrl = `${SITE_URL}/api/og/certificate/${encodeURIComponent(
+      credentialHash,
+    )}`;
+    const pageUrl = `${SITE_URL}/verify/${encodeURIComponent(credentialHash)}`;
+
+    return {
+      title,
+      description,
+      openGraph: {
+        title,
+        description,
+        type: 'website',
+        url: pageUrl,
+        images: [
+          {
+            url: imageUrl,
+            width: 1200,
+            height: 630,
+            alt: title,
+          },
+        ],
+      },
+      twitter: {
+        card: 'summary_large_image',
+        title,
+        description,
+        images: [imageUrl],
+      },
+    };
+  }
+
   const certificate = await getCertificate(credentialHash);
 
   if (!certificate) {
@@ -33,7 +139,8 @@ export async function generateMetadata({
     };
   }
 
-  const learner = certificate.studentName || certificate.studentPseudonym || 'Anonymous Learner';
+  const learner =
+    certificate.studentName || certificate.studentPseudonym || 'Anonymous Learner';
   const status = certificate.revoked ? 'Revoked' : 'Valid';
   const title = `${certificate.courseTitle} — ${learner}`;
   const description = `${status} certificate issued by ${certificate.issuer} on ${formatDate(
@@ -64,7 +171,8 @@ export default async function VerifyCertificatePage({ params }: VerifyPageProps)
     notFound();
   }
 
-  const learner = certificate.studentName || certificate.studentPseudonym || 'Anonymous Learner';
+  const learner =
+    certificate.studentName || certificate.studentPseudonym || 'Anonymous Learner';
   const isRevoked = certificate.revoked;
 
   return (
@@ -92,7 +200,11 @@ export default async function VerifyCertificatePage({ params }: VerifyPageProps)
             </h2>
             <span
               role="status"
-              aria-label={isRevoked ? 'Certificate status: Revoked' : 'Certificate status: Valid'}
+              aria-label={
+                isRevoked
+                  ? 'Certificate status: Revoked'
+                  : 'Certificate status: Valid'
+              }
               className={`inline-flex items-center rounded-full px-4 py-1.5 text-sm font-semibold ${
                 isRevoked
                   ? 'bg-red-100 text-red-800'
@@ -159,6 +271,8 @@ export default async function VerifyCertificatePage({ params }: VerifyPageProps)
             revoked={isRevoked}
           />
         </section>
+
+        <VerifyCredentialClient />
       </div>
     </main>
   );

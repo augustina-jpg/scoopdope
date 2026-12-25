@@ -1,18 +1,43 @@
-.PHONY: help dev test lint migrate build-contracts docker-up docker-down replay-events
+.PHONY: help setup check-tools .env install dev test lint migrate seed build-contracts docker-up docker-down replay-events
 
 help:
 	@echo "Available commands:"
 	@echo "  make help            - Show this help message"
+	@echo "  make setup           - Set up the complete local development environment"
+	@echo "  make check-tools     - Verify required tools and versions are installed"
+	@echo "  make install         - Install Node dependencies"
 	@echo "  make dev             - Start backend and frontend in development mode"
 	@echo "  make test            - Run all tests (backend, frontend, contracts)"
 	@echo "  make lint            - Run linter on all apps"
 	@echo "  make migrate         - Run database migrations for the backend"
+	@echo "  make seed            - Seed the database with development data"
 	@echo "  make build-contracts - Build all smart contracts"
 	@echo "  make docker-up       - Start PostgreSQL and Redis via Docker Compose"
 	@echo "  make docker-down     - Stop and remove Docker Compose services"
 	@echo "  make replay-events   - Replay on-chain contract events to rehydrate DB state (set DRY_RUN=1 for a read-only report)"
 
-dev:
+setup: check-tools .env install migrate seed
+	@echo "✅ Local environment ready. Run: make dev"
+
+check-tools:
+	@command -v node >/dev/null || (echo "Node.js required" && exit 1)
+	@command -v cargo >/dev/null || (echo "Rust required" && exit 1)
+	@command -v stellar >/dev/null || (echo "Stellar CLI required" && exit 1)
+	@node --version | grep -qE 'v(1[89]|2[0-9])' || (echo "Node.js >= 18 required" && exit 1)
+
+.env:
+	@if [ -f .env ]; then \
+		echo "==> .env already exists, skipping"; \
+	else \
+		cp .env.example .env; \
+		echo "Created .env from .env.example — edit before proceeding"; \
+	fi
+
+install:
+	@echo "==> Installing Node dependencies..."
+	npm install
+
+dev: docker-up
 	@echo "==> Starting backend and frontend..."
 	npm run dev:backend & npm run dev:frontend
 
@@ -32,6 +57,10 @@ lint:
 migrate:
 	@echo "==> Running database migrations..."
 	npm run migration:run --workspace=apps/backend
+
+seed:
+	@echo "==> Seeding the database..."
+	npm run seed --workspace=apps/backend
 
 build-contracts:
 	@echo "==> Building smart contracts..."

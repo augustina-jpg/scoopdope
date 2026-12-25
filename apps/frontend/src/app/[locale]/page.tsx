@@ -1,7 +1,40 @@
+import type { Metadata } from 'next';
 import { useTranslations } from 'next-intl';
 import Link from 'next/link';
 import { headers } from 'next/headers';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
+
+const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL ?? 'https://scoopdope.com';
+const HERO_IMAGE = `${SITE_URL}/images/og/home-hero.png`;
+const HOME_TITLE = 'Learn Blockchain on scoopdope';
+const HOME_DESCRIPTION =
+  'Master blockchain development with hands-on courses, real-world projects, and verifiable certificates.';
+
+export const metadata: Metadata = {
+  title: HOME_TITLE,
+  description: HOME_DESCRIPTION,
+  openGraph: {
+    type: 'website',
+    url: SITE_URL,
+    siteName: 'scoopdope',
+    title: HOME_TITLE,
+    description: HOME_DESCRIPTION,
+    images: [
+      {
+        url: HERO_IMAGE,
+        width: 1200,
+        height: 630,
+        alt: HOME_TITLE,
+      },
+    ],
+  },
+  twitter: {
+    card: 'summary_large_image',
+    title: HOME_TITLE,
+    description: HOME_DESCRIPTION,
+    images: [HERO_IMAGE],
+  },
+};
 
 export default function HomePage() {
   const t = useTranslations('home');
