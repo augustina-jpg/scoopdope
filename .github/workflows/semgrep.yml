@@ -61,7 +61,7 @@ jobs:
 
       - name: Post findings as PR review comments
         if: always() && github.event_name == 'pull_request' && hashFiles('semgrep-results.sarif') != ''
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           SEMGREP_SARIF_FILE: semgrep-results.sarif
         with:
