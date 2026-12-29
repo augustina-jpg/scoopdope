@@ -1,6 +1,52 @@
 # Contributing
 
-Thanks for your interest in contributing! This guide covers branch naming, commit message conventions, and the pull request process.
+Thanks for your interest in contributing! This guide covers local environment setup, branch naming, commit message conventions, and the pull request process.
+
+## Local development setup
+
+The fastest way to get a working local environment is the `make setup` target. It checks your toolchain, creates `.env` from `.env.example` if it is missing, installs Node dependencies, builds the Rust contracts, runs database migrations, and seeds the database:
+
+```bash
+git clone <your-fork-url>
+cd <repo>
+make setup
+```
+
+When it finishes, edit `.env` if needed and start the backend and frontend together with:
+
+```bash
+make dev
+```
+
+`make dev` starts the Postgres and Redis containers via Docker Compose and runs the backend and frontend dev servers.
+
+### Required tools
+
+`make setup` runs `make check-tools` first, which verifies the following are installed and on your `PATH`:
+
+- **Node.js 18 or newer** (`node --version` must report v18, v19, or v20+)
+- **Rust / Cargo** — install via [rustup](https://rustup.rs/)
+- **Stellar CLI** — `cargo install --locked stellar-cli --features opt`
+- **Docker** — used by `make dev` to run Postgres and Redis
+
+You can run the check on its own at any time:
+
+```bash
+make check-tools
+```
+
+CI runs `make check-tools` as well, so the versions it verifies match the ones the project expects.
+
+### Manual setup
+
+If you prefer not to use `make setup`, the equivalent steps are:
+
+```bash
+cp .env.example .env
+pnpm install
+./scripts/build.sh
+# run DB migrations and seed the database
+```
 
 ## Branch naming
 
@@ -110,7 +156,7 @@ Guidelines:
 
 1. Fork the repository and create your branch from `main` using the naming convention above.
 2. Make your changes, keeping commits focused and following the commit conventions.
-3. Ensure the project builds and any relevant tests pass locally.
+3. Ensure the project builds and any relevant tests pass locally (run `make setup` first if you have not already set up your environment).
 4. Open a pull request against `main` with a clear title and description.
    - Describe the problem and the approach taken.
    - Link the related issue(s) (e.g. `Closes #1069`).
@@ -124,6 +170,8 @@ Guidelines:
 The Soroban smart contracts live under `contracts/`. This section walks through setting up the Rust/Soroban toolchain, running the contract test suite, and deploying contracts to a local Stellar testnet. All commands below are verified on a clean Ubuntu 22.04 environment.
 
 ### Prerequisites
+
+> If you already ran `make setup`, the Rust, `wasm32-unknown-unknown`, and Stellar CLI prerequisites below are already installed and verified by `make check-tools`.
 
 - **Rust 1.75 or newer.** Install or update via [rustup](https://rustup.rs/):
 
