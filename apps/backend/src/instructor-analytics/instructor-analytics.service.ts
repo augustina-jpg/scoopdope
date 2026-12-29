@@ -1,4 +1,10 @@
-import { Injectable, Logger, Inject, ForbiddenException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  Inject,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
@@ -8,7 +14,11 @@ import { Progress } from '../progress/progress.entity';
 import { Lesson } from '../courses/lesson.entity';
 import { Course } from '../courses/course.entity';
 import { StudySession } from '../study-sessions/study-session.entity';
-=======
+import { VideoEvent } from '../analytics/video-event.entity';
+import {
+  DEFAULT_REVENUE_SHARE_PERCENT,
+  InstructorAssignmentService,
+} from '../courses/instructor-assignment.service';
 
 export interface DateRangeFilter {
   from?: Date;
@@ -26,6 +36,30 @@ export interface LessonDifficulty {
   moduleId: string;
   dropCount: number;
   avgProgressAtDrop: number;
+}
+
+export interface VideoHeatmapSegment {
+  /** Start of the segment in seconds */
+  startSeconds: number;
+  /** End of the segment in seconds */
+  endSeconds: number;
+  /** Number of replay (seek-back) events landing in this segment */
+  replayCount: number;
+}
+
+export interface LessonVideoHeatmap {
+  lessonId: string;
+  lessonTitle: string;
+  /** Number of distinct learners who played the video */
+  uniqueViewers: number;
+  /** Number of learners who reached the end of the video */
+  completions: number;
+  /** Completion percentage (0-100) */
+  completionPercentage: number;
+  /** Most-replayed segment, if any replay activity was recorded */
+  mostReplayedSegment?: VideoHeatmapSegment;
+  /** Replay counts bucketed into fixed-size segments */
+  segments: VideoHeatmapSegment[];
 }
 
 export interface WeeklyEnrollmentPoint {
@@ -93,7 +127,6 @@ export interface InstructorLiveMetrics {
 
 export interface InstructorCourseAnalytics {
   courseId: string;
-=======
   /** Total number of enrollments */
   totalEnrollments: number;
   /** Number of students who completed the course */
@@ -135,8 +168,9 @@ export class InstructorAnalyticsService {
     private courseRepo: Repository<Course>,
     @InjectRepository(StudySession)
     private studySessionRepo: Repository<StudySession>,
+    @InjectRepository(VideoEvent)
+    private videoEventRepo: Repository<VideoEvent>,
     @Inject(CACHE_MANAGER) private cache: Cache,
-=======
     private instructorAssignmentService: InstructorAssignmentService,
   ) {}
 
@@ -362,19 +396,16 @@ export class InstructorAnalyticsService {
 
   /**
    * Get full analytics dashboard for a specific course, optionally filtered by date range.
-=======
-   * When `instructorId` is provided, verifies the course belongs to that instructor
-   * (admins bypass the ownership check).
+   * Always verifies the course belongs to `instructorId`; only admins bypass the
+   * ownership check.
    */
   async getCourseAnalytics(
     courseId: string,
-    filter: DateRangeFilter = {},
-    instructorId?: string,
-    isAdmin = false,
+    filter: DateRangeFilter,
+    instructorId: string,
+    isAdmin: boolean,
   ): Promise<InstructorCourseAnalytics> {
-    if (instructorId) {
-      await this.assertCourseOwnership(courseId, instructorId, isAdmin);
-    }
+    await this.assertCourseOwnership(courseId, instructorId, isAdmin);
 
     const cacheKey = `${this.CACHE_PREFIX}${courseId}:${filter.from?.toISOString() ?? ''}:${filter.to?.toISOString() ?? ''}`;
     const cached = await this.cache.get<InstructorCourseAnalytics>(cacheKey);
@@ -473,7 +504,7 @@ export class InstructorAnalyticsService {
         : 0;
 
     const revenueSharePercent =
-      await this.instructorAssignmentService.getRevenueSharePercent(instructorId);
+      await this.getRevenueSharePercent(instructorId);
 
     const result = {
       totalStudents,
@@ -489,20 +520,41 @@ export class InstructorAnalyticsService {
   }
 
   /**
+   * Get the per-lesson video heatmap for a course the instructor owns
+   * (admins bypass the ownership check).
+   */
+  async getCourseVideoHeatmap(
+    courseId: string,
+    filter: DateRangeFilter,
+    instructorId: string,
+    isAdmin: boolean,
+  ): Promise<LessonVideoHeatmap[]> {
+    await this.assertCourseOwnership(courseId, instructorId, isAdmin);
+    return this.getVideoHeatmap(courseId, filter);
+  }
+
+  /**
    * Aggregate raw video events for every lesson in a course into a per-lesson
    * heatmap: completion percentage plus the most-replayed segment.
    */
-  async getVideoHeatmap(courseId: string): Promise<LessonVideoHeatmap[]> {
+  private async getVideoHeatmap(
+    courseId: string,
+    filter: DateRangeFilter = {},
+  ): Promise<LessonVideoHeatmap[]> {
     const SEGMENT_SIZE = 10; // seconds per heatmap bucket
 
-    const lessons = await this.lessonRepo.find({ where: { courseId } });
+    const lessons = await this.lessonRepo.find({
+      where: { module: { courseId } },
+    });
     if (!lessons.length) return [];
 
     const lessonIds = lessons.map((l) => l.id);
-    const events = await this.videoEventRepo
+    const qb = this.videoEventRepo
       .createQueryBuilder('v')
-      .where('v.lessonId IN (:...lessonIds)', { lessonIds })
-      .getMany();
+      .where('v.lessonId IN (:...lessonIds)', { lessonIds });
+    if (filter.from) qb.andWhere('v.createdAt >= :from', { from: filter.from });
+    if (filter.to) qb.andWhere('v.createdAt <= :to', { to: filter.to });
+    const events = await qb.getMany();
 
     if (!events.length) return [];
 
@@ -575,6 +627,16 @@ export class InstructorAnalyticsService {
   }
 
   // ── Private helpers ──────────────────────────────────────────────────────────
+
+  /** Revenue share for the instructor, or the default when none is recorded. */
+  private async getRevenueSharePercent(instructorId: string): Promise<number> {
+    try {
+      return await this.instructorAssignmentService.getRevenueShare(instructorId);
+    } catch (err) {
+      if (err instanceof NotFoundException) return DEFAULT_REVENUE_SHARE_PERCENT;
+      throw err;
+    }
+  }
 
   /**
    * Resolve the ids of all courses owned by the instructor. Prefers the
@@ -713,7 +775,6 @@ export class InstructorAnalyticsService {
   }
 
   private buildEmptyWeeklySeries(): WeeklyEnrollmentPoint[] {
-=======
     const series: WeeklyEnrollmentPoint[] = [];
     for (let i = this.SUMMARY_WEEKS - 1; i >= 0; i--) {
       const d = this.startOfWeek(new Date(Date.now() - i * 7 * 86_400_000));

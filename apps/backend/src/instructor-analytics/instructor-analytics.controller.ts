@@ -18,6 +18,7 @@ import {
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
+import { OwnInstructorScopeGuard } from './own-instructor-scope.guard';
 import {
   InstructorAnalyticsService,
   DateRangeFilter,
@@ -25,7 +26,7 @@ import {
 
 @ApiTags('instructor-analytics')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, OwnInstructorScopeGuard)
 @Controller('v1')
 export class InstructorAnalyticsController {
   constructor(
