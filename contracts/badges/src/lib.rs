@@ -20,6 +20,10 @@ pub enum DataKey {
     NextId,
     /// Badge type record keyed by badge type symbol.
     BadgeType(Symbol),
+    /// Vec<Address> of authorised cross-contract callers.
+    CallerWhitelist,
+    /// Address of the governance contract.
+    Governance,
 }
 
 // =============================================================================
@@ -91,6 +95,10 @@ impl BadgesContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::NextId, &1_u64);
+        let empty: Vec<Address> = Vec::new(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &empty);
     }
 
     /// Returns the address of the contract admin.
@@ -102,6 +110,47 @@ impl BadgesContract {
     /// The admin `Address` stored during initialization.
     pub fn get_admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    // -------------------------------------------------------------------------
+    // Caller whitelist (governance only)
+    // -------------------------------------------------------------------------
+
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Sets the governance contract address. Admin only, one-time setup.
+    pub fn set_governance(env: Env, admin: Address, governance: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set governance");
+        env.storage().instance().set(&DataKey::Governance, &governance);
+    }
+
+    /// Updates the caller whitelist. Only callable by the governance contract.
+    pub fn set_caller_whitelist(env: Env, caller: Address, allowed_callers: Vec<Address>) {
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not set");
+        assert!(caller == governance, "Caller not authorised");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed_callers);
+    }
+
+    fn assert_whitelisted_caller(env: &Env, caller: &Address) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(allowed_callers.contains(caller), "Caller not authorised");
     }
 
     // -------------------------------------------------------------------------
@@ -203,7 +252,11 @@ impl BadgesContract {
     // Minting (admin only)
     // -------------------------------------------------------------------------
 
-    /// Mints a new badge of the given type to a recipient. Admin only.
+    /// Mints a badge of the given type to a recipient. Admin only.
+    ///
+    /// Idempotent: if `recipient` already holds a badge of `badge_type`, the
+    /// existing badge id is returned and no state is changed or event emitted,
+    /// so callers can safely retry.
     ///
     /// # Arguments
     /// * `env` - The Soroban environment.
@@ -212,7 +265,7 @@ impl BadgesContract {
     /// * `badge_type` - Symbol identifying the badge type to mint.
     ///
     /// # Returns
-    /// The id of the newly minted badge.
+    /// The id of the newly minted badge, or of the badge already held.
     ///
     /// # Panics
     /// Panics if `admin` is not the stored admin or if the badge type does not exist.
@@ -220,12 +273,20 @@ impl BadgesContract {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         assert!(admin == stored_admin, "Only admin can mint");
+        Self::assert_whitelisted_caller(&env, &admin);
         assert!(
             env.storage()
                 .instance()
                 .has(&DataKey::BadgeType(badge_type.clone())),
             "Badge type does not exist"
         );
+
+        // Already awarded: return the existing badge rather than minting another.
+        for badge in Self::get_badges_by_owner(env.clone(), recipient.clone()).iter() {
+            if badge.badge_type == badge_type {
+                return badge.id;
+            }
+        }
 
         let id: u64 = env.storage().instance().get(&DataKey::NextId).unwrap();
         let badge = BadgeRecord {
@@ -359,7 +420,7 @@ impl BadgesContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Events as _};
 
     fn setup() -> (Env, BadgesContractClient<'static>, Address) {
         let env = Env::default();
@@ -432,6 +493,52 @@ mod tests {
         let badge = client.get_badge(&id).unwrap();
         assert_eq!(badge.owner, recipient);
         assert_eq!(badge.badge_type, badge_type);
+    }
+
+    #[test]
+    fn test_mint_badge_twice_is_idempotent() {
+        let (env, client, admin) = setup();
+        let recipient = Address::generate(&env);
+        let badge_type = symbol_short!("FIRST");
+        let desc = String::from_str(&env, "First course completion");
+
+        client.create_badge_type(&admin, &badge_type, &desc);
+        let first_id = client.mint_badge(&admin, &recipient, &badge_type);
+        let events_after_first = env.events().all().len();
+        let second_id = client.mint_badge(&admin, &recipient, &badge_type);
+
+        assert_eq!(first_id, second_id);
+        assert_eq!(env.events().all().len(), events_after_first);
+
+        let badges = client.get_badges_by_owner(&recipient);
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges.get(0).unwrap().id, first_id);
+        assert!(client.get_badge(&(first_id + 1)).is_none());
+        assert_eq!(client.get_badge_type(&badge_type).unwrap().total_minted, 1);
+    }
+
+    #[test]
+    fn test_repeat_mint_does_not_affect_other_badges() {
+        let (env, client, admin) = setup();
+        let user1 = Address::generate(&env);
+        let user2 = Address::generate(&env);
+        let badge_type1 = symbol_short!("FIRST");
+        let badge_type2 = symbol_short!("SECOND");
+        let desc = String::from_str(&env, "Badge");
+
+        client.create_badge_type(&admin, &badge_type1, &desc);
+        client.create_badge_type(&admin, &badge_type2, &desc);
+        assert_eq!(client.mint_badge(&admin, &user1, &badge_type1), 1);
+        assert_eq!(client.mint_badge(&admin, &user1, &badge_type1), 1);
+
+        // A different type or a different user still mints, with no id gap.
+        assert_eq!(client.mint_badge(&admin, &user1, &badge_type2), 2);
+        assert_eq!(client.mint_badge(&admin, &user2, &badge_type1), 3);
+        // The match is found even when it is not the first badge held.
+        assert_eq!(client.mint_badge(&admin, &user1, &badge_type2), 2);
+
+        assert_eq!(client.get_badges_by_owner(&user1).len(), 2);
+        assert_eq!(client.get_badges_by_owner(&user2).len(), 1);
     }
 
     #[test]
@@ -550,5 +657,58 @@ mod tests {
         // No mocked auths: require_auth must fail.
         env.set_auths(&[]);
         client.extend_ttl(&100_000, &500_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_mint_badge_rejects_unauthorized_caller() {
+        let (env, client, admin) = setup();
+        let recipient = Address::generate(&env);
+        let badge_type = symbol_short!("FIRST");
+        let desc = String::from_str(&env, "First course completion");
+
+        client.create_badge_type(&admin, &badge_type, &desc);
+        // Whitelist is empty: admin is not an authorised cross-contract caller.
+        client.mint_badge(&admin, &recipient, &badge_type);
+    }
+
+    #[test]
+    fn test_mint_badge_allows_whitelisted_caller() {
+        let (env, client, admin) = setup();
+        let governance = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let badge_type = symbol_short!("FIRST");
+        let desc = String::from_str(&env, "First course completion");
+
+        client.set_governance(&admin, &governance);
+        let mut allowed = Vec::new(&env);
+        allowed.push_back(admin.clone());
+        client.set_caller_whitelist(&governance, &allowed);
+
+        client.create_badge_type(&admin, &badge_type, &desc);
+        let id = client.mint_badge(&admin, &recipient, &badge_type);
+        assert_eq!(id, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_set_caller_whitelist_requires_governance() {
+        let (env, client, admin) = setup();
+        let governance = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        client.set_governance(&admin, &governance);
+
+        let mut allowed = Vec::new(&env);
+        allowed.push_back(attacker.clone());
+        client.set_caller_whitelist(&attacker, &allowed);
+    }
+
+    #[test]
+    #[should_panic(expected = "Governance not set")]
+    fn test_set_caller_whitelist_requires_governance_configured() {
+        let (env, client, _) = setup();
+        let caller = Address::generate(&env);
+        let allowed = Vec::new(&env);
+        client.set_caller_whitelist(&caller, &allowed);
     }
 }

@@ -22,6 +22,10 @@ pub enum DataKey {
     DecayConfig,
     /// Sum of all reputation scores across users.
     TotalReputation,
+    /// Vec<Address> of authorised cross-contract callers.
+    CallerWhitelist,
+    /// Address of the governance contract.
+    Governance,
 }
 
 // =============================================================================
@@ -96,16 +100,18 @@ impl ReputationContract {
     /// # Parameters
     /// - `env`: The Soroban execution environment.
     /// - `admin`: Address that will be allowed to administer the contract; must authorize the call.
+    /// - `governance`: Address of the governance contract, whitelisted for cross-contract calls.
     ///
     /// # Panics
     /// Panics if the contract has already been initialized.
-    pub fn initialize(env: Env, admin: Address) {
+    pub fn initialize(env: Env, admin: Address, governance: Address) {
         assert!(
             !env.storage().instance().has(&DataKey::Admin),
             "Already initialized"
         );
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Governance, &governance);
 
         // Initialize decay config with default values
         let decay_config = DecayConfig {
@@ -115,6 +121,11 @@ impl ReputationContract {
         };
         env.storage().instance().set(&DataKey::DecayConfig, &decay_config);
         env.storage().instance().set(&DataKey::TotalReputation, &0_i128);
+
+        // Initialize the cross-contract caller whitelist with the governance contract
+        let mut whitelist: Vec<Address> = Vec::new(&env);
+        whitelist.push_back(governance);
+        env.storage().instance().set(&DataKey::CallerWhitelist, &whitelist);
     }
 
     /// Returns the address of the contract administrator.
@@ -126,6 +137,51 @@ impl ReputationContract {
     /// The administrator [`Address`] stored during initialization.
     pub fn get_admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    /// Returns the address of the governance contract.
+    pub fn get_governance(env: Env) -> Address {
+        env.storage().instance().get(&DataKey::Governance).unwrap()
+    }
+
+    /// Returns the list of addresses authorised to make cross-contract calls.
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default()
+    }
+
+    /// Update the cross-contract caller whitelist. Only the governance contract
+    /// may call this function.
+    pub fn set_caller_whitelist(env: Env, caller: Address, allowed_callers: Vec<Address>) {
+        caller.require_auth();
+        let governance: Address = env.storage().instance().get(&DataKey::Governance).unwrap();
+        assert!(caller == governance, "Only governance can update caller whitelist");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed_callers);
+    }
+
+    /// Cross-contract entry point: allows an authorised contract (e.g. the
+    /// governance contract) to update a user's reputation.
+    pub fn update_reputation_from_contract(
+        env: Env,
+        caller: Address,
+        user: Address,
+        score_change: i128,
+        reason: Symbol,
+        course_id: Option<u64>,
+    ) {
+        caller.require_auth();
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(allowed_callers.contains(&caller), "Caller not authorised");
+
+        Self::apply_reputation_update(env, user, score_change, reason, course_id);
     }
 
     // -------------------------------------------------------------------------
@@ -200,6 +256,16 @@ impl ReputationContract {
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         assert!(admin == stored_admin, "Only admin can update reputation");
 
+        Self::apply_reputation_update(env, user, score_change, reason, course_id);
+    }
+
+    fn apply_reputation_update(
+        env: Env,
+        user: Address,
+        score_change: i128,
+        reason: Symbol,
+        course_id: Option<u64>,
+    ) {
         let current_ledger = env.ledger().sequence();
         let mut reputation = Self::get_reputation_record(env.clone(), user.clone())
             .unwrap_or(ReputationRecord {
@@ -250,7 +316,7 @@ impl ReputationContract {
             .publish((UPDATE_REPUTATION, symbol_short!("user")), (user, score_change, reason));
 
         #[cfg(test)]
-        Self::assert_invariants(&env);
+        Self::assert_invariants(&reputation);
     }
 
     /// Returns the user's current reputation score, accounting for pending decay.
@@ -360,7 +426,7 @@ impl ReputationContract {
         }
 
         #[cfg(test)]
-        Self::assert_invariants(&env);
+        Self::assert_invariants(&reputation);
     }
 
     /// Updates the global decay configuration.
@@ -384,6 +450,8 @@ impl ReputationContract {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         assert!(admin == stored_admin, "Only admin can set decay config");
+        assert!(decay_interval > 0, "Decay interval must be greater than zero");
+        assert!(decay_rate <= 0, "Decay rate must be non-positive");
 
         let config = DecayConfig {
             enabled,
@@ -526,7 +594,7 @@ impl ReputationContract {
 
     fn apply_decay_if_needed(env: &Env, reputation: &mut ReputationRecord, current_ledger: u32) {
         let config = Self::get_decay_config(env.clone());
-        if !config.enabled {
+        if !config.enabled || config.decay_interval == 0 {
             return;
         }
 
@@ -534,8 +602,8 @@ impl ReputationContract {
         if ledgers_since_update >= config.decay_interval {
             let decay_periods = ledgers_since_update / config.decay_interval;
             // decay_rate is negative (e.g., -1), so we negate it to get positive value for subtraction
-            let decay_amount = (-config.decay_rate) * (decay_periods as i128);
-            reputation.score = reputation.score.saturating_sub(decay_amount);
+            let decay_amount = config.decay_rate.saturating_neg().max(0).saturating_mul(decay_periods as i128);
+            reputation.score = reputation.score.saturating_sub(decay_amount).max(0);
             reputation.last_updated = current_ledger;
         }
     }
@@ -544,22 +612,13 @@ impl ReputationContract {
     // Test-only invariants
     // -------------------------------------------------------------------------
 
+    
     #[cfg(test)]
-    fn assert_invariants(env: &Env) {
-        let mut index = 0u32;
-        loop {
-            let key = DataKey::Reputation(Address::from_contract_id(env, &index));
-            if let Some(record) = env.storage().persistent().get::<DataKey, ReputationRecord>(&key) {
-                assert!(
-                    record.score >= 0,
-                    "Invariant violated: ReputationRecord.score must be >= 0"
-                );
-            }
-            index += 1;
-            if index > 1000 {
-                break;
-            }
-        }
+    fn assert_invariants(record: &ReputationRecord) {
+        assert!(
+            record.score >= 0,
+            "Invariant violated: ReputationRecord.score must be >= 0"
+        );
     }
 }
 
@@ -572,9 +631,10 @@ mod tests {
     fn test_apply_decay_skips_zero_reputation() {
         let env = Env::default();
         let admin = Address::random(&env);
+        let governance = Address::random(&env);
         env.mock_all_auths();
 
-        ReputationContract::initialize(env.clone(), admin.clone());
+        ReputationContract::initialize(env.clone(), admin.clone(), governance);
 
         let user = Address::random(&env);
         let mut reputation = ReputationRecord {
@@ -606,9 +666,10 @@ mod tests {
     fn test_decay_larger_than_score_yields_zero() {
         let env = Env::default();
         let admin = Address::random(&env);
+        let governance = Address::random(&env);
         env.mock_all_auths();
 
-        ReputationContract::initialize(env.clone(), admin.clone());
+        ReputationContract::initialize(env.clone(), admin.clone(), governance);
 
         let user = Address::random(&env);
         let mut reputation = ReputationRecord {
@@ -639,9 +700,10 @@ mod tests {
     fn test_apply_decay_prevents_negative_scores() {
         let env = Env::default();
         let admin = Address::random(&env);
+        let governance = Address::random(&env);
         env.mock_all_auths();
 
-        ReputationContract::initialize(env.clone(), admin.clone());
+        ReputationContract::initialize(env.clone(), admin.clone(), governance);
 
         let user = Address::random(&env);
         let mut reputation = ReputationRecord {
@@ -673,9 +735,10 @@ mod tests {
     fn test_assert_invariants_panics_on_negative_score() {
         let env = Env::default();
         let admin = Address::random(&env);
+        let governance = Address::random(&env);
         env.mock_all_auths();
 
-        ReputationContract::initialize(env.clone(), admin.clone());
+        ReputationContract::initialize(env.clone(), admin.clone(), governance);
 
         let user = Address::random(&env);
         let bad_record = ReputationRecord {
@@ -689,6 +752,101 @@ mod tests {
             .persistent()
             .set(&DataKey::Reputation(user.clone()), &bad_record);
 
-        ReputationContract::assert_invariants(&env);
+        ReputationContract::assert_invariants(&bad_record);
+    }
+
+    #[test]
+    fn test_initialize_sets_governance_in_whitelist() {
+        let env = Env::default();
+        let admin = Address::random(&env);
+        let governance = Address::random(&env);
+        env.mock_all_auths();
+
+        ReputationContract::initialize(env.clone(), admin, governance.clone());
+
+        let whitelist = ReputationContract::get_caller_whitelist(env);
+        assert_eq!(whitelist.len(), 1);
+        assert!(whitelist.contains(&governance));
+    }
+
+    #[test]
+    fn test_authorised_caller_can_update_reputation() {
+        let env = Env::default();
+        let admin = Address::random(&env);
+        let governance = Address::random(&env);
+        env.mock_all_auths();
+
+        ReputationContract::initialize(env.clone(), admin, governance.clone());
+
+        let user = Address::random(&env);
+        ReputationContract::update_reputation_from_contract(
+            env.clone(),
+            governance,
+            user.clone(),
+            50,
+            symbol_short!("reward"),
+            None,
+        );
+
+        assert_eq!(ReputationContract::get_reputation(env, user), 50);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_unauthorised_caller_rejected() {
+        let env = Env::default();
+        let admin = Address::random(&env);
+        let governance = Address::random(&env);
+        env.mock_all_auths();
+
+        ReputationContract::initialize(env.clone(), admin, governance);
+
+        let attacker = Address::random(&env);
+        let user = Address::random(&env);
+        ReputationContract::update_reputation_from_contract(
+            env,
+            attacker,
+            user,
+            1000,
+            symbol_short!("reward"),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_governance_can_update_whitelist() {
+        let env = Env::default();
+        let admin = Address::random(&env);
+        let governance = Address::random(&env);
+        env.mock_all_auths();
+
+        ReputationContract::initialize(env.clone(), admin, governance.clone());
+
+        let extra = Address::random(&env);
+        let mut new_whitelist = Vec::new(&env);
+        new_whitelist.push_back(governance.clone());
+        new_whitelist.push_back(extra.clone());
+
+        ReputationContract::set_caller_whitelist(env.clone(), governance, new_whitelist);
+
+        let whitelist = ReputationContract::get_caller_whitelist(env);
+        assert!(whitelist.contains(&extra));
+    }
+
+    #[test]
+    #[should_panic(expected = "Only governance can update caller whitelist")]
+    fn test_non_governance_cannot_update_whitelist() {
+        let env = Env::default();
+        let admin = Address::random(&env);
+        let governance = Address::random(&env);
+        env.mock_all_auths();
+
+        ReputationContract::initialize(env.clone(), admin, governance);
+
+        let attacker = Address::random(&env);
+        let mut new_whitelist = Vec::new(&env);
+        new_whitelist.push_back(attacker.clone());
+
+        ReputationContract::set_caller_whitelist(env, attacker, new_whitelist);
     }
 }

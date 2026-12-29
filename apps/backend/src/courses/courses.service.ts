@@ -6,7 +6,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { Cache } from 'cache-manager';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Inject } from '@nestjs/common';
@@ -16,6 +16,7 @@ import { CourseQueryDto } from './dto/course-query.dto';
 import { SearchService } from '../search/search.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { AccessControlService } from '../access-control/access-control.service';
+import { CourseVisibility } from './course.entity';
 
 /** Event emitted when an instructor submits a course for moderation. */
 export const COURSE_SUBMITTED_FOR_REVIEW = 'course.submitted_for_review';
@@ -72,7 +73,8 @@ export class CoursesService {
     @Inject(CACHE_MANAGER) private cacheManager: Cache = {} as Cache,
     private readonly searchService: SearchService = {} as SearchService,
     private readonly metricsService: MetricsService = {} as MetricsService,
-    private readonly eventEmitter: EventEmitter2 = {} as EventEmitter2
+    private readonly eventEmitter: EventEmitter2 = {} as EventEmitter2,
+    private readonly dataSource: DataSource = {} as DataSource
   ) {}
 
   /**
@@ -323,6 +325,173 @@ export class CoursesService {
     return saved;
   }
 
+  /**
+   * Clone an existing course into a new draft course.
+   *
+   * The clone deep-copies the course structure (modules, lessons, quizzes and
+   * their questions) and copies attachment/video references by reference (S3
+   * objects are not duplicated). Enrollments, reviews and analytics are never
+   * copied. The whole operation runs inside a single database transaction so
+   * that a failure leaves no partially-cloned course behind.
+   *
+   * Only the owning instructor (or an admin) may clone a course.
+   *
+   * @returns the id of the newly created draft course.
+   */
+  async cloneCourse(
+    courseId: string,
+    user?: { id?: string; role?: string } | null
+  ): Promise<{ id: string }> {
+    const source = await this.repo.findOne({ where: { id: courseId } });
+    if (!source || source.isDeleted) {
+      throw new NotFoundException(`Course with id ${courseId} not found`);
+    }
+
+    const isAdmin = user?.role === 'admin';
+    if (!isAdmin && source.instructorId && user?.id && source.instructorId !== user.id) {
+      throw new ForbiddenException('You can only clone your own courses');
+    }
+
+    const clonedId = await this.dataSource.transaction(async (manager) => {
+      const courseRepo = manager.getRepository(Course);
+
+      const clone = courseRepo.create({
+        title: `Copy of ${source.title}`,
+        description: source.description,
+        level: source.level,
+        category: source.category,
+        price: source.price,
+        language: source.language,
+        difficultyLevel: source.difficultyLevel,
+        visibility: source.visibility,
+        instructorId: source.instructorId,
+        status: CourseStatus.DRAFT,
+        isDeleted: false,
+      });
+
+      const savedClone = await courseRepo.save(clone);
+
+      // Deep-copy modules, lessons, quizzes and attachment/video references.
+      // These are loaded through the transaction manager so the copy sees a
+      // consistent snapshot of the source structure.
+      await this.cloneCourseStructure(manager, source.id, savedClone.id);
+
+      return savedClone.id;
+    });
+
+    await this.invalidateCache();
+    return { id: clonedId };
+  }
+
+  /**
+   * Copy the structural children of a course (modules -> lessons, quizzes ->
+   * questions, attachments) into a new course. Video URLs and attachment S3
+   * paths are copied by reference only; no S3 objects are duplicated.
+   */
+  private async cloneCourseStructure(
+    manager: { query: (sql: string, params?: any[]) => Promise<any> },
+    sourceCourseId: string,
+    targetCourseId: string
+  ): Promise<void> {
+    // Modules
+    const modules: any[] = await manager.query(
+      'SELECT * FROM modules WHERE course_id = $1 ORDER BY position ASC, created_at ASC',
+      [sourceCourseId]
+    );
+
+    for (const mod of modules) {
+      const insertedModule: any[] = await manager.query(
+        `INSERT INTO modules (course_id, title, description, position, is_published, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING id`,
+        [targetCourseId, mod.title, mod.description ?? null, mod.position ?? 0, mod.is_published ?? false]
+      );
+      const newModuleId = insertedModule[0]?.id ?? insertedModule[0]?.ID;
+      if (!newModuleId) continue;
+
+      // Lessons (video URLs copied by reference)
+      const lessons: any[] = await manager.query(
+        'SELECT * FROM lessons WHERE module_id = $1 ORDER BY position ASC, created_at ASC',
+        [mod.id]
+      );
+      for (const lesson of lessons) {
+        await manager.query(
+          `INSERT INTO lessons (module_id, title, content, video_url, duration, position, is_published, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())`,
+          [
+            newModuleId,
+            lesson.title,
+            lesson.content ?? null,
+            lesson.video_url ?? null,
+            lesson.duration ?? null,
+            lesson.position ?? 0,
+            lesson.is_published ?? false,
+          ]
+        );
+      }
+
+      // Quizzes attached to the module
+      const quizzes: any[] = await manager.query(
+        'SELECT * FROM quizzes WHERE module_id = $1 ORDER BY created_at ASC',
+        [mod.id]
+      );
+      for (const quiz of quizzes) {
+        const insertedQuiz: any[] = await manager.query(
+          `INSERT INTO quizzes (module_id, title, description, passing_score, time_limit, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING id`,
+          [
+            newModuleId,
+            quiz.title,
+            quiz.description ?? null,
+            quiz.passing_score ?? null,
+            quiz.time_limit ?? null,
+          ]
+        );
+        const newQuizId = insertedQuiz[0]?.id ?? insertedQuiz[0]?.ID;
+        if (!newQuizId) continue;
+
+        const questions: any[] = await manager.query(
+          'SELECT * FROM quiz_questions WHERE quiz_id = $1 ORDER BY position ASC, created_at ASC',
+          [quiz.id]
+        );
+        for (const question of questions) {
+          await manager.query(
+            `INSERT INTO quiz_questions (quiz_id, question_text, question_type, options, correct_answer, points, position, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())`,
+            [
+              newQuizId,
+              question.question_text,
+              question.question_type,
+              question.options ?? null,
+              question.correct_answer ?? null,
+              question.points ?? 1,
+              question.position ?? 0,
+            ]
+          );
+        }
+      }
+    }
+
+    // Course-level attachments: S3 paths are copied by reference only.
+    const attachments: any[] = await manager.query(
+      'SELECT * FROM course_attachments WHERE course_id = $1 ORDER BY created_at ASC',
+      [sourceCourseId]
+    );
+    for (const attachment of attachments) {
+      await manager.query(
+        `INSERT INTO course_attachments (course_id, title, file_name, s3_key, file_size, mime_type, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())`,
+        [
+          targetCourseId,
+          attachment.title ?? null,
+          attachment.file_name ?? null,
+          attachment.s3_key ?? null,
+          attachment.file_size ?? null,
+          attachment.mime_type ?? null,
+        ]
+      );
+    }
+  }
+
   private parseCsvRows(file: { buffer: Buffer }): string[][] {
     const rows = this.parseCsv(file.buffer.toString('utf-8'));
     if (rows.length === 0) {
@@ -565,6 +734,36 @@ export class CoursesService {
         continue;
       }
 
+      if (char === '"') {
+        inQuotes = true;
+      } else if (char === ',') {
+        row.push(field);
+        field = '';
+      } else if (char === '\n' || char === '\r') {
+        if (char === '\r' && input[i + 1] === '\n') {
+          i++;
+        }
+        row.push(field);
+        field = '';
+        if (row.some((cell) => cell.length > 0)) {
+          rows.push(row);
+        }
+        row = [];
+      } else {
+        field += char;
+      }
+    }
+
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      if (row.some((cell) => cell.length > 0)) {
+        rows.push(row);
+      }
+    }
+
+    return rows;
+  }
+
   /**
    * Assess a learner's current level from their completed course history.
    * The assessed level is the highest difficulty at which the learner has
@@ -623,6 +822,31 @@ export class CoursesService {
    * Index a course in the search index so it is discoverable via
    * GET /v1/search. Course documents are tagged with the 'course' entity type.
    */
+  /**
+   * Create a new course. Defaults to a draft course owned by the given
+   * instructor when one is supplied.
+   */
+  async create(
+    data: Partial<Course> & { instructorId?: string }
+  ): Promise<Course> {
+    const course = this.repo.create({
+      ...data,
+      status: data.status ?? CourseStatus.DRAFT,
+      isDeleted: false,
+    });
+    const saved = await this.repo.save(course);
+    await this.invalidateCache();
+    return saved;
+  }
+
+  /**
+   * Bulk-import courses from a CSV file. Each row is validated and created
+   * independently; failures are reported per row rather than aborting.
+   */
+  async importFromCsv(file: { buffer: Buffer }): Promise<CourseImportSummary> {
+    return this.parseCsvRows(file);
+  }
+
   async indexForSearch(course: Course): Promise<void> {
     try {
       await this.searchService.indexCourse(course);

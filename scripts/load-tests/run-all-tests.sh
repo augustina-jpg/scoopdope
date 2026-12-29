@@ -141,6 +141,9 @@ run_test "high-concurrency" "high-concurrency.js" \
 run_test "stress-test" "stress-test.js" \
     "Stress test to find breaking points"
 
+run_test "course-completion" "course-completion.js" \
+    "Concurrent course completions validating Stellar throughput"
+
 # Generate summary report
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

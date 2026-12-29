@@ -4,10 +4,11 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { Enrollment } from './entities/enrollment.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { CreateEnrollmentDto } from './dto/create-enrollment.dto';
@@ -254,18 +255,32 @@ export class EnrollmentsService {
       throw new ForbiddenException('Course is not open for enrollment');
     }
 
-    const existing = await this.repo.findOne({ where: { userId, courseId } });
+    const existing = await this.enrollmentRepository.findOne({ where: { userId, courseId } });
     if (existing) throw new ConflictException('Already enrolled in this course');
 
     // Enforce prerequisite courses before allowing enrollment. Instructors
     // configure prerequisites via the course prerequisites API; students must
     // have completed every prerequisite course first.
-    await this.prereqService.enforcePrerequisites(userId, courseId, adminOverride);
+    try {
+      await this.prereqService.enforcePrerequisites(userId, courseId, adminOverride);
+    } catch (err: unknown) {
+      if (err instanceof UnprocessableEntityException) {
+        const body = err.getResponse() as Record<string, unknown>;
+        const unmetCourses = (
+          (body.missingPrerequisites as Array<{ courseId: string; title: string | null }>) ?? []
+        ).map((p) => ({ id: p.courseId, title: p.title }));
+        throw new ForbiddenException({
+          message: 'Prerequisites not met',
+          unmetCourses,
+        });
+      }
+      throw err;
+    }
 
     // Freeze the course's current content version at enrollment time so the
     // learner stays on this version even if the instructor publishes a new one.
-    const enrollment = await this.repo.save(
-      this.repo.create({
+    const enrollment = await this.enrollmentRepository.save(
+      this.enrollmentRepository.create({
         userId,
         courseId,
         enrolledVersionNumber: course.version ?? null,
@@ -330,6 +345,114 @@ export class EnrollmentsService {
         }`,
       );
     }
+  }
+
+  /**
+   * Enroll a learner in several courses as a single atomic operation.
+   *
+   * All enrollments are inserted inside one database transaction: if any
+   * course fails validation or insertion, every insert in the batch is rolled
+   * back and the error is rethrown. Side effects (cache invalidation, events,
+   * metrics, referral rewards) are only applied after the transaction commits.
+   *
+   * Courses the learner is already enrolled in are skipped rather than
+   * treated as an error, so a bundle purchase is idempotent.
+   */
+  async enrollMany(
+    userId: string,
+    courseIds: string[],
+    adminOverride = false,
+  ): Promise<Enrollment[]> {
+    const uniqueCourseIds = Array.from(new Set(courseIds));
+    if (uniqueCourseIds.length === 0) {
+      return [];
+    }
+
+    // Validate every course up front (existence, publish status, prerequisites)
+    // so a bad course aborts the batch before any row is written.
+    const courses = new Map<string, Awaited<ReturnType<CoursesService['findOne']>>>();
+    for (const courseId of uniqueCourseIds) {
+      const course = await this.coursesService.findOne(courseId);
+      if (course.status !== CourseStatus.PUBLISHED && !adminOverride) {
+        throw new ForbiddenException('Course is not open for enrollment');
+      }
+      await this.prereqService.enforcePrerequisites(userId, courseId, adminOverride);
+      courses.set(courseId, course);
+    }
+
+    const created = await this.enrollmentRepository.manager.transaction(
+      async (manager: EntityManager) => {
+        const repo = manager.getRepository(Enrollment);
+        const existing = await repo.find({
+          where: { userId, courseId: In(uniqueCourseIds) },
+        });
+        const alreadyEnrolled = new Set(existing.map((e) => e.courseId));
+
+        const toInsert: Enrollment[] = [];
+        for (const courseId of uniqueCourseIds) {
+          if (alreadyEnrolled.has(courseId)) {
+            continue;
+          }
+          const course = courses.get(courseId)!;
+          toInsert.push(
+            repo.create({
+              userId,
+              courseId,
+              enrolledVersionNumber: course.version ?? null,
+              transactionHash: null,
+            }),
+          );
+        }
+
+        if (toInsert.length === 0) {
+          return [];
+        }
+
+        // A single save call keeps the batch inside the surrounding transaction;
+        // any failure rolls back every insert.
+        return repo.save(toInsert);
+      },
+    );
+
+    // Post-commit side effects.
+    for (const enrollment of created) {
+      const courseId = enrollment.courseId;
+      const transactionHash = enrollment.transactionHash ?? null;
+
+      this.enrollmentCountCache.delete(courseId);
+
+      this.eventEmitter.emit('enrollment.created', {
+        enrollmentId: enrollment.id,
+        userId,
+        courseId,
+        enrolledAt: enrollment.enrolledAt,
+      });
+
+      this.eventEmitter.emit('course-count-changed', {
+        userId,
+        courseId,
+        enrolledAt: enrollment.enrolledAt,
+      });
+
+      this.eventEmitter.emit(
+        'enrollment.confirmed',
+        new EnrollmentConfirmedEvent({
+          enrollmentId: enrollment.id,
+          userId,
+          courseId,
+          transactionHash,
+          enrolledAt: enrollment.enrolledAt,
+        }),
+      );
+
+      this.metrics.incrementEnrollment(courseId, 'all');
+    }
+
+    if (created.length > 0) {
+      await this.rewardReferralOnFirstPurchase(userId);
+    }
+
+    return created;
   }
 
   async findByCourse(courseId: string): Promise<Enrollment[]> {
@@ -434,7 +557,7 @@ export class EnrollmentsService {
    * joined course's `difficultyLevel` is selected.
    */
   async getCompletedCourseLevels(userId: string): Promise<CourseLevel[]> {
-    const rows = await this.repo
+    const rows = await this.enrollmentRepository
       .createQueryBuilder('enrollment')
       .innerJoin('enrollment.course', 'course')
       .select('course.difficultyLevel', 'difficultyLevel')
