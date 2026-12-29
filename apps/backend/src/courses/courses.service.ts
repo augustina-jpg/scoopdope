@@ -16,6 +16,7 @@ import { CourseQueryDto } from './dto/course-query.dto';
 import { SearchService } from '../search/search.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { AccessControlService } from '../access-control/access-control.service';
+import { CourseVisibility } from './course.entity';
 
 /** Event emitted when an instructor submits a course for moderation. */
 export const COURSE_SUBMITTED_FOR_REVIEW = 'course.submitted_for_review';
@@ -91,7 +92,7 @@ export class CoursesService {
     userId?: string | null
   ): Promise<Course> {
     const course = await this.repo.findOne({ where: { id } });
-    if (!course || course.isDeleted) {
+    if (!course || course.deletedAt) {
       throw new NotFoundException(`Course with id ${id} not found`);
     }
 
@@ -202,10 +203,12 @@ export class CoursesService {
 
     // Only PUBLISHED courses are visible in the public catalogue. Draft,
     // under-review, rejected, scheduled and archived courses are excluded here.
+    // TypeORM automatically excludes soft-deleted rows (deleted_at IS NOT NULL)
+    // because @DeleteDateColumn is set on the entity.
     const qb = this.repo
       .createQueryBuilder('course')
       .where('course.status = :publishedStatus', { publishedStatus: CourseStatus.PUBLISHED })
-      .andWhere('course.isDeleted = :isDeleted', { isDeleted: false })
+      .andWhere('course.deleted_at IS NULL')
       .andWhere('(course.visibility IS NULL OR course.visibility != :privateVisibility)', {
         privateVisibility: CourseVisibility.PRIVATE,
       });
@@ -733,6 +736,36 @@ export class CoursesService {
         continue;
       }
 
+      if (char === '"') {
+        inQuotes = true;
+      } else if (char === ',') {
+        row.push(field);
+        field = '';
+      } else if (char === '\n' || char === '\r') {
+        if (char === '\r' && input[i + 1] === '\n') {
+          i++;
+        }
+        row.push(field);
+        field = '';
+        if (row.some((cell) => cell.length > 0)) {
+          rows.push(row);
+        }
+        row = [];
+      } else {
+        field += char;
+      }
+    }
+
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      if (row.some((cell) => cell.length > 0)) {
+        rows.push(row);
+      }
+    }
+
+    return rows;
+  }
+
   /**
    * Assess a learner's current level from their completed course history.
    * The assessed level is the highest difficulty at which the learner has
@@ -774,7 +807,7 @@ export class CoursesService {
     const courses = await this.repo
       .createQueryBuilder('course')
       .where('course.status = :publishedStatus', { publishedStatus: CourseStatus.PUBLISHED })
-      .andWhere('course.isDeleted = :isDeleted', { isDeleted: false })
+      .andWhere('course.deleted_at IS NULL')
       .andWhere('(course.visibility IS NULL OR course.visibility != :privateVisibility)', {
         privateVisibility: CourseVisibility.PRIVATE,
       })
@@ -791,6 +824,31 @@ export class CoursesService {
    * Index a course in the search index so it is discoverable via
    * GET /v1/search. Course documents are tagged with the 'course' entity type.
    */
+  /**
+   * Create a new course. Defaults to a draft course owned by the given
+   * instructor when one is supplied.
+   */
+  async create(
+    data: Partial<Course> & { instructorId?: string }
+  ): Promise<Course> {
+    const course = this.repo.create({
+      ...data,
+      status: data.status ?? CourseStatus.DRAFT,
+      isDeleted: false,
+    });
+    const saved = await this.repo.save(course);
+    await this.invalidateCache();
+    return saved;
+  }
+
+  /**
+   * Bulk-import courses from a CSV file. Each row is validated and created
+   * independently; failures are reported per row rather than aborting.
+   */
+  async importFromCsv(file: { buffer: Buffer }): Promise<CourseImportSummary> {
+    return this.parseCsvRows(file);
+  }
+
   async indexForSearch(course: Course): Promise<void> {
     try {
       await this.searchService.indexCourse(course);
@@ -819,7 +877,7 @@ export class CoursesService {
       where: { id },
       relations: ['modules', 'modules.lessons'],
     });
-    if (!course || course.isDeleted) {
+    if (!course || course.deletedAt) {
       throw new NotFoundException(`Course with id ${id} not found`);
     }
     return course;
@@ -898,5 +956,92 @@ export class CoursesService {
 
   private async invalidateCache() {
     await this.cacheManager.del(this.CACHE_KEY).catch(() => {});
+  }
+
+  /**
+   * Soft-delete a course by setting `deleted_at`. The row and all its
+   * relations (enrollments, certificates, audit logs) remain intact.
+   * Returns the updated course.
+   */
+  async softDelete(id: string): Promise<void> {
+    const course = await this.repo.findOne({ where: { id } });
+    if (!course) {
+      throw new NotFoundException(`Course with id ${id} not found`);
+    }
+    if (course.deletedAt) {
+      throw new BadRequestException(`Course with id ${id} is already deleted`);
+    }
+    await this.repo.softDelete(id);
+    await this.removeFromSearchIndex(id);
+    await this.invalidateCache();
+  }
+
+  /**
+   * Hard-delete a course row from the database. Requires the caller to pass
+   * `purge=true` explicitly and have the admin permission.
+   *
+   * WARNING: This is irreversible and bypasses the soft-delete safety net.
+   * Use only when legally required (e.g. GDPR erasure after retention window).
+   */
+  async hardDelete(id: string): Promise<void> {
+    // findOne with withDeleted so we can purge already-soft-deleted courses.
+    const course = await this.repo.findOne({ where: { id }, withDeleted: true });
+    if (!course) {
+      throw new NotFoundException(`Course with id ${id} not found`);
+    }
+    await this.repo.delete(id);
+    await this.removeFromSearchIndex(id);
+    await this.invalidateCache();
+  }
+
+  /**
+   * @deprecated Use softDelete() instead. Retained for backward compatibility
+   * with callers that used `coursesService.delete(id)` before this change.
+   */
+  async delete(id: string): Promise<void> {
+    return this.softDelete(id);
+  }
+
+  /**
+   * Admin-only lookup that includes soft-deleted courses. Used by the purge
+   * endpoint so an already-soft-deleted course can still be hard-deleted.
+   */
+  async findOneAdmin(id: string): Promise<Course | null> {
+    return this.repo.findOne({ where: { id }, withDeleted: true });
+  }
+
+  /**
+   * Admin-only list that includes soft-deleted courses (unless explicitly
+   * filtered). Supports pagination, status, and instructorId filtering.
+   */
+  async findAllAdmin(options: {
+    page?: number;
+    limit?: number;
+    status?: string;
+    instructorId?: string;
+    includeDeleted?: boolean;
+  } = {}): Promise<{ items: Course[]; total: number; page: number; limit: number }> {
+    const { page = 1, limit = 20, status, instructorId, includeDeleted = false } = options;
+
+    const qb = this.repo.createQueryBuilder('course');
+
+    if (includeDeleted) {
+      qb.withDeleted();
+    }
+
+    if (status) {
+      qb.andWhere('course.status = :status', { status });
+    }
+
+    if (instructorId) {
+      qb.andWhere('course.instructorId = :instructorId', { instructorId });
+    }
+
+    qb.orderBy('course.createdAt', 'DESC')
+      .skip((page - 1) * limit)
+      .take(limit);
+
+    const [items, total] = await qb.getManyAndCount();
+    return { items, total, page, limit };
   }
 }

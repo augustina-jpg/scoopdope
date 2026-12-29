@@ -519,6 +519,82 @@ export class CertificatesService {
   }
 
   /**
+   * Revokes every certificate belonging to a user (used by the GDPR
+   * right-to-erasure flow, where the student withdraws consent to hold the
+   * credential).
+   *
+   * For each certificate that has not already been revoked:
+   *  1. If it was minted on-chain, invoke the Soroban revocation call.
+   *  2. Mark the row as revoked (`revokedAt`, `revocationReason`, `status`).
+   *
+   * Failures on individual certificates are logged and collected in the
+   * returned summary so the caller can decide whether to retry; they never
+   * abort the whole batch.
+   */
+  async revokeCertificatesForUser(
+    userId: string,
+    reason = 'gdpr_erasure',
+  ): Promise<{
+    total: number;
+    revoked: number;
+    alreadyRevoked: number;
+    failed: number;
+    revokedCertificateIds: string[];
+    failedCertificateIds: string[];
+  }> {
+    const certificates = await this.certificatesRepository.find({
+      where: { userId },
+      order: { issuedAt: 'DESC' },
+    });
+
+    const summary = {
+      total: certificates.length,
+      revoked: 0,
+      alreadyRevoked: 0,
+      failed: 0,
+      revokedCertificateIds: [] as string[],
+      failedCertificateIds: [] as string[],
+    };
+
+    for (const certificate of certificates) {
+      if (certificate.revokedAt) {
+        summary.alreadyRevoked += 1;
+        continue;
+      }
+
+      try {
+        if (certificate.stellarTransactionId) {
+          await this.stellarService.revokeCertificate(
+            certificate.certificateHash,
+            reason,
+          );
+        }
+
+        certificate.revokedAt = new Date();
+        certificate.revocationReason = reason;
+        certificate.status = 'revoked';
+        await this.certificatesRepository.save(certificate);
+
+        summary.revoked += 1;
+        summary.revokedCertificateIds.push(certificate.id);
+
+        this.logger.log(
+          `Certificate revoked for user=${userId} certificate=${certificate.id} reason=${reason}`,
+        );
+      } catch (err: unknown) {
+        summary.failed += 1;
+        summary.failedCertificateIds.push(certificate.id);
+        this.logger.error(
+          `Failed to revoke certificate=${certificate.id} for user=${userId}: ${redactErrorMessage(err)}`,
+          redactStackTrace(err),
+        );
+      }
+    }
+
+    return summary;
+  }
+
+  /**
    * Returns all certificates belonging to a user, including course and
    * learning-path relations. Used by the GDPR data export to serialise the
    * user's certificates into a JSON file.

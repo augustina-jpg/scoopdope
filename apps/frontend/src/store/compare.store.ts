@@ -24,16 +24,23 @@ interface CompareState {
   isSelected: (courseId: string) => boolean;
   clear: () => void;
   isFull: () => boolean;
+  /** Number of courses currently selected (for accessible status announcements). */
+  count: () => number;
+  /** Maximum number of courses that can be compared at once. */
+  maxCompare: number;
 }
 
 export const useCompareStore = create<CompareState>((set, get) => ({
   selected: [],
+  maxCompare: MAX_COMPARE,
 
   isSelected: (courseId) => get().selected.some((c) => c.id === courseId),
   isFull: () => get().selected.length >= MAX_COMPARE,
+  count: () => get().selected.length,
 
   add: (course) => {
     if (get().isFull()) return;
+    if (get().isSelected(course.id)) return;
     set((s) => ({ selected: [...s.selected, course] }));
   },
 

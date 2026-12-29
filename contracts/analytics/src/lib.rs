@@ -27,6 +27,8 @@ pub enum DataKey {
     StudentMilestones(Address, Symbol), // (student, course) → Vec<u32> (achieved milestones)
     Revocation(Address, Symbol), // (student, course) → RevocationRecord
     RevokedCredentials(Address), // persistent: Vec<Symbol> — revoked courses per student
+    CallerWhitelist,             // instance: Vec<Address> — authorised cross-contract callers
+    PendingWhitelist,            // instance: Vec<Address> — proposed whitelist awaiting governance approval
 }
 
 // =============================================================================
@@ -112,6 +114,68 @@ impl AnalyticsContract {
         );
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        // Cross-contract callers must be explicitly whitelisted by the admin.
+        let whitelist: Vec<Address> = vec![&env];
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &whitelist);
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-contract caller whitelist
+    // -------------------------------------------------------------------------
+
+    /// Returns the current list of authorised cross-contract callers.
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| vec![&env])
+    }
+
+    /// Propose a new caller whitelist. Only the admin may propose; the change
+    /// does not take effect until approved through governance.
+    pub fn propose_caller_whitelist(env: Env, admin: Address, callers: Vec<Address>) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can propose whitelist");
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingWhitelist, &callers);
+    }
+
+    /// Apply a previously proposed caller whitelist. This is the governance
+    /// entry point: the caller must be the admin (acting on behalf of a passed
+    /// governance proposal) and a proposal must exist.
+    pub fn apply_caller_whitelist(env: Env, governance: Address) {
+        governance.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(
+            governance == stored_admin,
+            "Whitelist update requires governance"
+        );
+        let pending: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingWhitelist)
+            .expect("No pending whitelist proposal");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &pending);
+        env.storage().instance().remove(&DataKey::PendingWhitelist);
+    }
+
+    /// Assert that `caller` is on the cross-contract caller whitelist.
+    fn require_whitelisted_caller(env: &Env, caller: &Address) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(
+            allowed_callers.contains(caller),
+            "Caller not authorised"
+        );
     }
 
     /// Transfer admin privileges to a new address.
@@ -662,18 +726,10 @@ impl AnalyticsContract {
         result
     }
 
-    /// Recompute and store the aggregated analytics statistics (admin only).
-    ///
-    /// # Parameters
-    /// - `env`: The Soroban execution environment.
-    /// - `admin`: The admin address authorizing the update.
-    ///
-    /// # Panics
-    /// Panics if `admin` is not the stored admin.
-    pub fn update_aggregates(env: Env, admin: Address) {
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert!(admin == stored_admin, "Only admin can update aggregates");
+    /// Cross-contract entry point: invoked by an authorised contract (e.g. the
+    /// course registry) to refresh aggregate analytics.
+    pub fn update_aggregates(env: Env, caller: Address) {
+        Self::require_whitelisted_caller(&env, &caller);
 
         // Update completion stats
         let mut stats = CompletionStats {
@@ -1431,5 +1487,75 @@ mod tests {
         let rec = client.get_progress(&student, &course).unwrap();
         assert_eq!(rec.progress_pct, 100);
         assert!(rec.completed);
+    }
+
+    // ============================================================================
+    // Cross-contract Caller Whitelist Tests
+    // ============================================================================
+
+    #[test]
+    fn test_whitelist_empty_after_initialize() {
+        let (_, client, _, _) = setup();
+        assert_eq!(client.get_caller_whitelist().len(), 0);
+    }
+
+    #[test]
+    fn test_whitelisted_caller_can_update_aggregates() {
+        let (env, client, admin, _) = setup();
+        let caller = Address::generate(&env);
+        let mut callers = vec![&env];
+        callers.push_back(caller.clone());
+        client.propose_caller_whitelist(&admin, &callers);
+        client.apply_caller_whitelist(&admin);
+        assert_eq!(client.get_caller_whitelist().len(), 1);
+        client.update_aggregates(&caller);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_unauthorized_caller_rejected_on_update_aggregates() {
+        let (env, client, _, _) = setup();
+        let attacker = Address::generate(&env);
+        client.update_aggregates(&attacker);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_non_whitelisted_caller_rejected_after_whitelist_set() {
+        let (env, client, admin, _) = setup();
+        let allowed = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let mut callers = vec![&env];
+        callers.push_back(allowed);
+        client.propose_caller_whitelist(&admin, &callers);
+        client.apply_caller_whitelist(&admin);
+        client.update_aggregates(&attacker);
+    }
+
+    #[test]
+    #[should_panic(expected = "Whitelist update requires governance")]
+    fn test_whitelist_update_requires_governance() {
+        let (env, client, admin, _) = setup();
+        let attacker = Address::generate(&env);
+        let mut callers = vec![&env];
+        callers.push_back(attacker.clone());
+        client.propose_caller_whitelist(&admin, &callers);
+        client.apply_caller_whitelist(&attacker);
+    }
+
+    #[test]
+    #[should_panic(expected = "No pending whitelist proposal")]
+    fn test_apply_whitelist_without_proposal_panics() {
+        let (_, client, admin, _) = setup();
+        client.apply_caller_whitelist(&admin);
+    }
+
+    #[test]
+    #[should_panic(expected = "Only admin can propose whitelist")]
+    fn test_non_admin_cannot_propose_whitelist() {
+        let (env, client, _, _) = setup();
+        let rando = Address::generate(&env);
+        let callers = vec![&env];
+        client.propose_caller_whitelist(&rando, &callers);
     }
 }

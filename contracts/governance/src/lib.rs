@@ -30,6 +30,10 @@ pub enum DataKey {
     TimelockLedgers,
     /// Quorum threshold in basis points (e.g. 1000 = 10%).
     QuorumBps,
+    /// Address of the buyback contract.
+    BuybackContract,
+    /// Burn rate approved by governance, awaiting execution.
+    PendingBurnRateBps,
 }
 
 // =============================================================================
@@ -149,6 +153,8 @@ const PROPOSAL_EXECUTED: Symbol = symbol_short!("exec");
 const UPGRADE_PROPOSED: Symbol = symbol_short!("upg_prop");
 const UPGRADE_APPROVED: Symbol = symbol_short!("upg_appr");
 const UPGRADE_EXECUTED: Symbol = symbol_short!("upg_exec");
+const BURN_RATE_PROPOSED: Symbol = symbol_short!("burn_prop");
+const BURN_RATE_UPDATED: Symbol = symbol_short!("burn_rate");
 
 // =============================================================================
 // Contract
@@ -224,6 +230,149 @@ impl GovernanceContract {
             .instance()
             .get(&DataKey::TimelockLedgers)
             .unwrap_or(0)
+    }
+
+    /// Sets the buyback contract address. Admin only; the address is used as
+    /// the target of governance-approved burn rate updates.
+    pub fn set_buyback_contract(env: Env, admin: Address, buyback_contract: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set buyback contract");
+        env.storage()
+            .instance()
+            .set(&DataKey::BuybackContract, &buyback_contract);
+    }
+
+    /// Returns the configured buyback contract address, if any.
+    pub fn get_buyback_contract(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::BuybackContract)
+    }
+
+    // -------------------------------------------------------------------------
+    // Burn rate governance
+    // -------------------------------------------------------------------------
+
+    /// Creates a governance proposal to update the buyback contract's
+    /// `burn_rate_bps`. The new rate is only applied once the proposal passes
+    /// quorum and is executed via `execute_burn_rate_proposal`.
+    pub fn propose_burn_rate(
+        env: Env,
+        proposer: Address,
+        new_burn_rate_bps: i128,
+        voting_end_ledger: u32,
+    ) -> u64 {
+        proposer.require_auth();
+        assert!(
+            new_burn_rate_bps >= 0 && new_burn_rate_bps <= BPS_DENOMINATOR,
+            "Burn rate must be between 0 and 10000 bps"
+        );
+        assert!(
+            voting_end_ledger > env.ledger().sequence(),
+            "Voting end must be in future"
+        );
+        assert!(
+            voting_end_ledger <= env.ledger().sequence() + 1_000_000,
+            "Voting duration exceeds maximum allowed bound"
+        );
+
+        let id: u64 = env.storage().instance().get(&DataKey::NextProposalId).unwrap();
+
+        let proposal = ProposalRecord {
+            id,
+            proposer: proposer.clone(),
+            title: String::from_str(&env, "burn_rate_bps"),
+            description: String::from_str(&env, "Governance update of buyback burn rate"),
+            voting_end_ledger,
+            votes_for: 0,
+            votes_against: 0,
+            executed: false,
+            created_at: env.ledger().timestamp(),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Proposal(id), &proposal);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingBurnRateBps, &new_burn_rate_bps);
+        env.storage()
+            .instance()
+            .set(&DataKey::NextProposalId, &(id + 1));
+
+        env.events().publish(
+            (BURN_RATE_PROPOSED, symbol_short!("id")),
+            (id, new_burn_rate_bps),
+        );
+
+        id
+    }
+
+    /// Executes a passed burn rate proposal, forwarding the new rate to the
+    /// buyback contract. Only governance can change the burn rate.
+    pub fn execute_burn_rate_proposal(env: Env, proposal_id: u64) {
+        let mut proposal: ProposalRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Proposal(proposal_id))
+            .expect("Proposal not found");
+
+        assert!(
+            env.ledger().sequence() >= proposal.voting_end_ledger,
+            "Voting still ongoing"
+        );
+        assert!(!proposal.executed, "Already executed");
+        assert!(
+            proposal.votes_for > proposal.votes_against,
+            "Proposal did not pass"
+        );
+
+        let total_votes_cast = add_votes(proposal.votes_for, proposal.votes_against);
+        let token_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenContract)
+            .unwrap();
+        let total_supply: i128 = env.invoke_contract(
+            &token_contract,
+            &symbol_short!("total_supply"),
+            soroban_sdk::vec![&env],
+        );
+        assert!(total_supply > 0, "Total supply is zero");
+
+        let quorum_bps: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::QuorumBps)
+            .unwrap_or(1000);
+        let quorum_threshold = quorum_threshold_bps(total_votes_cast, total_supply);
+        assert!(quorum_threshold >= quorum_bps, "Insufficient quorum");
+
+        let new_burn_rate_bps: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingBurnRateBps)
+            .expect("Burn rate not found");
+        let buyback_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::BuybackContract)
+            .expect("Buyback contract not set");
+
+        proposal.executed = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Proposal(proposal_id), &proposal);
+
+        env.invoke_contract::<()>(
+            &buyback_contract,
+            &symbol_short!("set_burn_rate"),
+            soroban_sdk::vec![&env, new_burn_rate_bps.into_val(&env)],
+        );
+
+        env.events().publish(
+            (BURN_RATE_UPDATED, symbol_short!("id")),
+            (proposal_id, new_burn_rate_bps),
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -901,6 +1050,38 @@ mod tests {
         });
 
         client.execute_proposal(&id);
+    }
+
+    #[test]
+    #[should_panic(expected = "Burn rate must be between 0 and 10000 bps")]
+    fn test_propose_burn_rate_out_of_range_panics() {
+        let (env, client, _, _, _) = setup();
+        let proposer = Address::generate(&env);
+        let end = env.ledger().sequence() + 100;
+
+        client.propose_burn_rate(&proposer, &10_001i128, &end);
+    }
+
+    #[test]
+    fn test_propose_burn_rate_creates_proposal() {
+        let (env, client, _, _, _) = setup();
+        let proposer = Address::generate(&env);
+        let end = env.ledger().sequence() + 100;
+
+        let id = client.propose_burn_rate(&proposer, &1000i128, &end);
+        let prop = client.get_proposal(&id).unwrap();
+        assert_eq!(prop.proposer, proposer);
+        assert!(!prop.executed);
+    }
+
+    #[test]
+    #[should_panic(expected = "Only admin can set buyback contract")]
+    fn test_set_buyback_contract_requires_admin() {
+        let (env, client, _, _, _) = setup();
+        let attacker = Address::generate(&env);
+        let buyback = Address::generate(&env);
+
+        client.set_buyback_contract(&attacker, &buyback);
     }
 
     #[test]

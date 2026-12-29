@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/commo
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Announcement } from './announcement.entity';
+import { AnnouncementRead } from './announcement-read.entity';
 import { Course } from '../courses/course.entity';
 import { User } from '../users/user.entity';
 import { Enrollment } from '../enrollments/enrollment.entity';
@@ -21,10 +22,23 @@ type AnnouncementWithInstructor = Announcement & {
   instructor?: InstructorDto;
 };
 
+export interface AnnouncementReadStats {
+  total_recipients: number;
+  read_count: number;
+  unread_count: number;
+  read_rate_percent: number;
+  unread_users: Array<{
+    id: string;
+    email: string;
+    username: string;
+  }>;
+}
+
 @Injectable()
 export class AnnouncementsService {
   constructor(
     @InjectRepository(Announcement) private repo: Repository<Announcement>,
+    @InjectRepository(AnnouncementRead) private readRepo: Repository<AnnouncementRead>,
     @InjectRepository(Course) private courseRepo: Repository<Course>,
     @InjectRepository(User) private userRepo: Repository<User>,
     @InjectRepository(Enrollment) private enrollmentRepo: Repository<Enrollment>,
@@ -56,6 +70,7 @@ export class AnnouncementsService {
       instructorId,
       title: dto.title,
       content: dto.content,
+      requiredRead: dto.requiredRead ?? false,
     });
 
     const saved = await this.repo.save(announcement);
@@ -74,7 +89,7 @@ export class AnnouncementsService {
     // Notify recipients asynchronously. Recipients are resolved at send time:
     // course announcements go only to currently enrolled learners, while
     // platform-wide announcements (admin role) broadcast to all users.
-    this.notifyRecipients(courseId, dto.title, isPlatformWide);
+    this.notifyRecipients(courseId, dto.title, isPlatformWide, saved.id);
 
     return result;
   }
@@ -114,6 +129,7 @@ export class AnnouncementsService {
         instructorId: true,
         title: true,
         content: true,
+        requiredRead: true,
         createdAt: true,
         instructor: {
           id: true,
@@ -157,6 +173,7 @@ export class AnnouncementsService {
         instructorId: true,
         title: true,
         content: true,
+        requiredRead: true,
         createdAt: true,
         instructor: {
           id: true,
@@ -171,9 +188,10 @@ export class AnnouncementsService {
   }
 
   /**
-   * Get a single announcement by ID
+   * Get a single announcement by ID.
+   * When a viewer is supplied, viewing the announcement records a read receipt.
    */
-  async findOne(id: string): Promise<AnnouncementWithInstructor> {
+  async findOne(id: string, viewerId?: string): Promise<AnnouncementWithInstructor> {
     const announcement = await this.repo.findOne({
       where: { id },
       relations: ['instructor'],
@@ -183,6 +201,7 @@ export class AnnouncementsService {
         instructorId: true,
         title: true,
         content: true,
+        requiredRead: true,
         createdAt: true,
         instructor: {
           id: true,
@@ -197,7 +216,96 @@ export class AnnouncementsService {
       throw new NotFoundException('Announcement not found');
     }
 
+    if (viewerId) {
+      await this.markAsRead(id, viewerId).catch((err) =>
+        console.error('Failed to record announcement read receipt:', err)
+      );
+    }
+
     return announcement;
+  }
+
+  /**
+   * Mark an announcement as read for the given user. Idempotent: repeated
+   * calls keep the original read timestamp.
+   */
+  async markAsRead(announcementId: string, userId: string): Promise<AnnouncementRead> {
+    const announcement = await this.repo.findOne({ where: { id: announcementId } });
+    if (!announcement) {
+      throw new NotFoundException('Announcement not found');
+    }
+
+    const existing = await this.readRepo.findOne({
+      where: { announcementId, userId },
+    });
+    if (existing) {
+      return existing;
+    }
+
+    const receipt = this.readRepo.create({ announcementId, userId });
+    try {
+      return await this.readRepo.save(receipt);
+    } catch (err) {
+      // Concurrent insert hit the unique constraint — return the stored row.
+      const stored = await this.readRepo.findOne({
+        where: { announcementId, userId },
+      });
+      if (stored) {
+        return stored;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Compute read-receipt statistics for an announcement.
+   * Recipients are resolved from the announcement scope: platform-wide
+   * announcements target all users, course announcements target enrolled users.
+   */
+  async getReadStats(announcementId: string): Promise<AnnouncementReadStats> {
+    const announcement = await this.repo.findOne({ where: { id: announcementId } });
+    if (!announcement) {
+      throw new NotFoundException('Announcement not found');
+    }
+
+    const isPlatformWide = await this.isAdmin(announcement.instructorId);
+    const recipientIds = isPlatformWide
+      ? await this.getAllUserIds()
+      : await this.getEnrolledUserIds(announcement.courseId);
+
+    const reads = await this.readRepo.find({
+      where: { announcementId },
+      select: { userId: true },
+    });
+    const readUserIds = new Set(reads.map((r) => r.userId));
+
+    const recipientSet = new Set(recipientIds);
+    const readCount = recipientIds.filter((id) => readUserIds.has(id)).length;
+    const totalRecipients = recipientSet.size;
+    const unreadCount = totalRecipients - readCount;
+    const readRatePercent =
+      totalRecipients === 0 ? 0 : Math.round((readCount / totalRecipients) * 100);
+
+    const unreadIds = recipientIds.filter((id) => !readUserIds.has(id));
+    const unreadUsers =
+      unreadIds.length === 0
+        ? []
+        : await this.userRepo.find({
+            where: unreadIds.map((id) => ({ id })),
+            select: ['id', 'email', 'username'],
+          });
+
+    return {
+      total_recipients: totalRecipients,
+      read_count: readCount,
+      unread_count: unreadCount,
+      read_rate_percent: readRatePercent,
+      unread_users: unreadUsers.map((u) => ({
+        id: u.id,
+        email: u.email,
+        username: u.username,
+      })),
+    };
   }
 
   /**
@@ -238,7 +346,8 @@ export class AnnouncementsService {
   private async notifyRecipients(
     courseId: string,
     announcementTitle: string,
-    isPlatformWide: boolean
+    isPlatformWide: boolean,
+    announcementId?: string
   ): Promise<void> {
     try {
       const recipientIds = isPlatformWide
@@ -256,7 +365,9 @@ export class AnnouncementsService {
       await Promise.all(
         recipientIds.map((userId) =>
           this.notifications
-            .create(userId, NotificationType.ANNOUNCEMENT, message)
+            .create(userId, NotificationType.ANNOUNCEMENT, message, {
+              announcementId,
+            })
             .catch((err) => console.error('Failed to notify user:', err))
         )
       );
