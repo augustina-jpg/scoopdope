@@ -30,6 +30,7 @@ import { TranscribeService } from './transcribe.service';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { MetricsModule } from '../metrics/metrics.module';
 import { User } from '../users/user.entity';
+import { Progress } from '../progress/progress.entity';
 import { CourseInstructor } from './course-instructor.entity';
 import { InstructorAssignmentService } from './instructor-assignment.service';
 import { InstructorAssignmentController } from './instructor-assignment.controller';
@@ -47,8 +48,10 @@ import { AnnouncementsModule } from '../announcements/announcements.module';
       Course,
       CourseModule,
       Lesson,
+      Category,
       Review,
       Enrollment,
+      Progress,
       CourseVersion,
       CoursePrerequisite,
       User,
@@ -67,6 +70,7 @@ import { AnnouncementsModule } from '../announcements/announcements.module';
     CoursesService,
     ModulesService,
     LessonsService,
+    CategoriesService,
     ReviewsService,
     CourseVersioningService,
     PrerequisitesService,
@@ -78,7 +82,9 @@ import { AnnouncementsModule } from '../announcements/announcements.module';
   ],
   controllers: [
     CoursesController,
+    AdminCoursesController,
     ModulesController,
+    CategoriesController,
     ReviewsController,
     CourseVersioningController,
     PrerequisitesController,

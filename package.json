@@ -1,13 +1,16 @@
 {
-  "name": "handsoff",
-  "version": "0.1.0",
+  "name": "scoopdope",
+  "version": "1.0.0",
   "private": true,
+  "description": "scoopdope - Blockchain Education Platform on Stellar",
   "workspaces": [
     "packages/types",
     "apps/frontend",
     "apps/backend"
   ],
   "scripts": {
+    "dev:frontend": "npm run dev --workspace=apps/frontend",
+    "dev:backend": "npm run start:dev --workspace=apps/backend",
     "dev": "npm run dev --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
@@ -15,6 +18,9 @@
     "lint": "npm run lint --workspaces --if-present",
     "check:licenses": "node scripts/check-licenses.js",
     "mutation": "stryker run"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   },
   "devDependencies": {
     "license-checker": "^25.0.1",

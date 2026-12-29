@@ -12,7 +12,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -81,7 +84,7 @@ jobs:
           STELLAR_NETWORK: testnet
           STELLAR_HORIZON_URL: https://horizon-testnet.stellar.org
           STELLAR_SOROBAN_RPC_URL: https://soroban-testnet.stellar.org
-          STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+          STELLAR_NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015'
           STELLAR_FUNDED_SECRET_KEY: ${{ secrets.STELLAR_TESTNET_FUNDED_SECRET_KEY }}
           STELLAR_FUNDED_PUBLIC_KEY: ${{ secrets.STELLAR_TESTNET_FUNDED_PUBLIC_KEY }}
 
@@ -102,8 +105,15 @@ jobs:
       - name: Run mutation tests
         run: npx stryker run
 
+  certificate-fonts:
+    name: Certificate Font Embedding
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v4
         with:
           name: stryker-report
           path: reports/mutation
