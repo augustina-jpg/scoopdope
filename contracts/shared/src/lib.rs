@@ -43,6 +43,7 @@ pub enum DataKey {
     CrossContractCall(u64),              // id → CrossContractCallRecord
     NextCallId,                          // u64 counter
     AuthorizedCallers(Address),          // contract → Vec<Address> (authorized callers)
+    CallerWhitelist(Address),            // target contract → Vec<Address> (whitelisted callers)
     WasmHistory,                         // Vec<BytesN<32>>
     CurrentVersion,                      // u32
     MigratedVersion,                     // u32
@@ -276,6 +277,96 @@ impl SharedContract {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Caller Whitelist (cross-invocation security)
+    // -------------------------------------------------------------------------
+
+    /// Initialize the caller whitelist for a target contract (admin only).
+    pub fn init_caller_whitelist(
+        env: Env,
+        admin: Address,
+        target_contract: Address,
+        callers: Vec<Address>,
+    ) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can initialize whitelist");
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist(target_contract.clone()), &callers);
+
+        env.events().publish(
+            (symbol_short!("shared"), symbol_short!("wl_init")),
+            target_contract,
+        );
+    }
+
+    /// Update the caller whitelist for a target contract. Governance only.
+    pub fn update_caller_whitelist(
+        env: Env,
+        governance: Address,
+        target_contract: Address,
+        callers: Vec<Address>,
+    ) {
+        governance.require_auth();
+        let stored_governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not set");
+        assert!(governance == stored_governance, "Only governance can update whitelist");
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist(target_contract.clone()), &callers);
+
+        env.events().publish(
+            (symbol_short!("shared"), symbol_short!("wl_upd")),
+            target_contract,
+        );
+    }
+
+    /// Get the caller whitelist for a target contract.
+    pub fn get_caller_whitelist(env: Env, target_contract: Address) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist(target_contract))
+            .unwrap_or_default()
+    }
+
+    /// Returns true if `caller` is on the whitelist for `target_contract`.
+    pub fn is_caller_whitelisted(
+        env: Env,
+        target_contract: Address,
+        caller: Address,
+    ) -> bool {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist(target_contract))
+            .unwrap_or_default();
+        allowed_callers.contains(&caller)
+    }
+
+    /// Panics with "Caller not authorised" unless `caller` is whitelisted for
+    /// `target_contract`.
+    pub fn require_whitelisted_caller(
+        env: Env,
+        target_contract: Address,
+        caller: Address,
+    ) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist(target_contract))
+            .unwrap_or_default();
+        assert!(
+            allowed_callers.contains(&caller),
+            "Caller not authorised"
+        );
+    }
+
     /// Record an outgoing cross-contract call and emit an initiation event.
     ///
     /// # Parameters
@@ -300,10 +391,11 @@ impl SharedContract {
     ) -> u64 {
         caller.require_auth();
 
-        // Check authorization
-        assert!(
-            Self::is_caller_authorized(env.clone(), target_contract.clone(), caller.clone()),
-            "Caller not authorized"
+        // Check authorization against the governance-managed whitelist
+        Self::require_whitelisted_caller(
+            env.clone(),
+            target_contract.clone(),
+            caller.clone(),
         );
 
         let id: u64 = env
@@ -372,10 +464,11 @@ impl SharedContract {
     ) {
         caller.require_auth();
 
-        // Check authorization
-        assert!(
-            Self::is_caller_authorized(env.clone(), source_contract.clone(), caller.clone()),
-            "Caller not authorized"
+        // Check authorization against the governance-managed whitelist
+        Self::require_whitelisted_caller(
+            env.clone(),
+            source_contract.clone(),
+            caller.clone(),
         );
 
         env.events().publish(

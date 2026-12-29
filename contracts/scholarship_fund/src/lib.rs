@@ -55,6 +55,53 @@ impl ScholarshipFundContract {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::FundBalance, &0_i128);
         env.storage().instance().set(&DataKey::ApplicationCount, &0_u64);
+        let empty: Vec<Address> = Vec::new(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &empty);
+    }
+
+    /// Sets the governance contract address. Only the admin may call this.
+    /// Once set, whitelist updates must be routed through governance.
+    pub fn set_governance(env: Env, admin: Address, governance: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set governance");
+        env.storage()
+            .instance()
+            .set(&DataKey::Governance, &governance);
+    }
+
+    /// Updates the caller whitelist. Requires a governance proposal: the
+    /// caller must be the configured governance contract, which must itself
+    /// authorise the call.
+    pub fn update_caller_whitelist(env: Env, caller: Address, allowed: Vec<Address>) {
+        caller.require_auth();
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not configured");
+        assert!(caller == governance, "Only governance can update whitelist");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed);
+    }
+
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    fn require_whitelisted_caller(env: &Env, caller: &Address) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(allowed_callers.contains(caller), "Caller not authorised");
     }
 
     /// Configures the token used for scholarship disbursements.
@@ -275,10 +322,11 @@ impl ScholarshipFundContract {
     /// # Panics
     /// Panics if `admin` is not the stored admin, the application does not
     /// exist or is not approved, or the fund balance is insufficient.
-    pub fn distribute_scholarship(env: Env, admin: Address, app_id: u64) {
-        admin.require_auth();
+    pub fn distribute_scholarship(env: Env, caller: Address, app_id: u64) {
+        caller.require_auth();
+        Self::require_whitelisted_caller(&env, &caller);
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert!(admin == stored_admin, "Only admin can distribute");
+        assert!(caller == stored_admin, "Only admin can distribute");
 
         let mut app: ScholarshipApplication = env
             .storage()

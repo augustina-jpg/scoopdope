@@ -14,6 +14,10 @@ pub enum DataKey {
     StudentCredentials(Address),
     /// Next credential ID to be assigned.
     NextCredentialId,
+    /// Addresses authorised to make cross-contract calls.
+    CallerWhitelist,
+    /// Address of the governance contract.
+    Governance,
 }
 
 /// A single credential metadata record.
@@ -88,15 +92,57 @@ impl CredentialMetadataContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::NextCredentialId, &1u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &Vec::<Address>::new(&env));
+    }
+
+    /// Set the governance contract address (admin only, one-time).
+    pub fn set_governance(env: Env, admin: Address, governance: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        assert!(admin == stored_admin, "Only admin can set governance");
+        assert!(
+            !env.storage().instance().has(&DataKey::Governance),
+            "Governance already set"
+        );
+        env.storage().instance().set(&DataKey::Governance, &governance);
+    }
+
+    /// Update the caller whitelist. Only callable by the governance contract.
+    pub fn update_caller_whitelist(env: Env, caller: Address, allowed_callers: Vec<Address>) {
+        caller.require_auth();
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not set");
+        assert!(caller == governance, "Only governance can update whitelist");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed_callers);
+    }
+
+    /// Return the current caller whitelist.
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default()
     }
 
     /// Store metadata for a new credential.
     /// This is immutable: once stored for a specific credential ID, it cannot be changed.
     /// Attempting to store metadata with an existing credential ID will panic to prevent data loss.
+    /// Cross-contract entry point: the caller must be on the caller whitelist.
     ///
     /// # Parameters
     /// - `env`: The Soroban environment.
-    /// - `admin`: The admin address; must authorize the call and match the stored admin.
+    /// - `caller`: The calling contract address; must authorize the call and be whitelisted.
     /// - `student`: The address of the student receiving the credential.
     /// - `course_name`: The name of the course.
     /// - `completion_date`: The Unix timestamp of course completion.
@@ -113,7 +159,7 @@ impl CredentialMetadataContract {
     /// or invalid.
     pub fn store_metadata(
         env: Env,
-        admin: Address,
+        caller: Address,
         student: Address,
         course_name: String,
         completion_date: u64,
@@ -121,9 +167,13 @@ impl CredentialMetadataContract {
         skills: Vec<String>,
         metadata: Map<Symbol, String>,
     ) -> u64 {
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("Not initialized");
-        assert!(admin == stored_admin, "Only admin can store metadata");
+        caller.require_auth();
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(allowed_callers.contains(&caller), "Caller not authorised");
 
         validate_metadata(&metadata);
 
@@ -172,13 +222,14 @@ impl CredentialMetadataContract {
         credential_id
     }
 
-    /// Update metadata for an existing credential (admin only).
+    /// Update metadata for an existing credential (whitelisted callers only).
     /// This function should be used sparingly and only for correcting legitimate errors.
     /// Each update is auditable through the event log.
+    /// Cross-contract entry point: the caller must be on the caller whitelist.
     ///
     /// # Parameters
     /// - `env`: The Soroban environment.
-    /// - `admin`: The admin address; must authorize the call and match the stored admin.
+    /// - `caller`: The calling contract address; must authorize the call and be whitelisted.
     /// - `credential_id`: The ID of the credential to update.
     /// - `course_name`: The replacement course name.
     /// - `completion_date`: The replacement completion timestamp.
@@ -191,7 +242,7 @@ impl CredentialMetadataContract {
     /// credential does not exist, or required metadata fields are missing or invalid.
     pub fn update_metadata(
         env: Env,
-        admin: Address,
+        caller: Address,
         credential_id: u64,
         course_name: String,
         completion_date: u64,
@@ -199,9 +250,13 @@ impl CredentialMetadataContract {
         skills: Vec<String>,
         metadata: Map<Symbol, String>,
     ) {
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("Not initialized");
-        assert!(admin == stored_admin, "Only admin can update metadata");
+        caller.require_auth();
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(allowed_callers.contains(&caller), "Caller not authorised");
 
         validate_metadata(&metadata);
 
