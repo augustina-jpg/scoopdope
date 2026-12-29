@@ -40,6 +40,19 @@ scrape_configs:
     metrics_path: '/health/version'
     scrape_interval: 60s
 
+  # Blackbox probe of the Soroban RPC endpoint. `up` and `probe_success`
+  # both drop to 0 for this job when the RPC node is unreachable, which
+  # drives the StellarSorobanRpcUnreachable alert (#1542).
+  - job_name: 'stellar-soroban-rpc'
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+      target: ['https://soroban-testnet.stellar.org']
+    static_configs:
+      - targets: ['blackbox-exporter:9115']
+    scrape_interval: 30s
+    scrape_timeout: 10s
+
   - job_name: 'prometheus'
     static_configs:
       - targets: ['localhost:9090']

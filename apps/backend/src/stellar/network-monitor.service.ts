@@ -2,13 +2,17 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import axios from 'axios';
 import { NetworkStatus, ServiceStatus } from './types/network-status.types';
+import { MetricsService } from '../metrics/metrics.service';
 
 @Injectable()
 export class NetworkMonitorService implements OnModuleInit {
   private readonly logger = new Logger(NetworkMonitorService.name);
   private status: NetworkStatus;
 
-  constructor(private configService: ConfigService) {
+  constructor(
+    private configService: ConfigService,
+    private readonly metricsService: MetricsService
+  ) {
     this.status = {
       horizon: { status: 'down', url: '', latencyMs: 0, lastChecked: '' },
       soroban: { status: 'down', url: '', latencyMs: 0, lastChecked: '' },
@@ -72,6 +76,11 @@ export class NetworkMonitorService implements OnModuleInit {
       this.checkService(horizonUrl, 'horizon'),
       this.checkService(sorobanUrl, 'soroban'),
     ]);
+
+    // Publish endpoint reachability so Prometheus can alert when the
+    // Soroban RPC node becomes unreachable (#1542).
+    this.metricsService.setStellarRpcUp('horizon', horizonStatus.status === 'healthy');
+    this.metricsService.setStellarRpcUp('soroban', sorobanStatus.status === 'healthy');
 
     this.status = {
       horizon: horizonStatus,

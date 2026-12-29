@@ -56,6 +56,9 @@ docker compose up -d backend postgres redis
 | `bst_minted_total` | Counter | `user_id` | BST reward tokens minted. Call `MetricsService.incrementBstMinted(userId)` when minting. |
 | `stellar_rpc_latency_seconds` | Histogram | `method`, `status` | Duration of every Soroban contract invocation, including retries. Status is `success`, `error`, or `timeout`. Buckets: 0.1s, 0.5s, 1s, 2s, 5s, 10s, 30s. |
 | `stellar_rpc_timeouts_total` | Counter | `method` | Total timed-out Soroban contract invocations. |
+| `stellar_transactions_total` | Counter | `operation` | Stellar transaction attempts (Soroban and Horizon), incremented by `StellarService.trackTransaction` for every operation such as `issue_credential`, `mint_reward`, `record_enrollment` or `transfer`. |
+| `stellar_transactions_failed_total` | Counter | `operation` | Stellar transactions that failed after all retries, incremented by `StellarService.trackTransaction` in the failure path. |
+| `stellar_rpc_up` | Gauge | `endpoint` | Reachability of the `horizon` and `soroban` endpoints as probed by `NetworkMonitorService` every 60 seconds (1=up, 0=down). |
 
 #### Default Node.js / process metrics (auto-collected by prom-client)
 
@@ -89,6 +92,13 @@ histogram_quantile(0.99, sum by (le, method) (rate(stellar_rpc_latency_seconds_b
 
 # Stellar RPC timeouts in the last 5 minutes
 sum(increase(stellar_rpc_timeouts_total[5m]))
+
+# Stellar transaction failure rate (%) over 10 minutes (#1542)
+100 * sum(rate(stellar_transactions_failed_total[10m]))
+  / clamp_min(sum(rate(stellar_transactions_total[10m])), 1e-9)
+
+# Soroban RPC reachability from the application probe (#1542)
+stellar_rpc_up{endpoint="soroban"}
 
 # Credentials issued per minute
 rate(credential_issued_total[1m])
@@ -437,8 +447,18 @@ groups:
           summary: "High HTTP error rate"
           description: "More than 5% of requests are returning 5xx errors for 2 minutes."
 
-      # Stellar RPC p95 latency above 5 seconds
+      # Stellar RPC p95 latency above 2 seconds (#1542)
       - alert: StellarRpcHighLatency
+        expr: histogram_quantile(0.95, sum(rate(stellar_rpc_latency_seconds_bucket[5m])) by (le)) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Stellar RPC p95 latency exceeds 2s"
+          description: "95th percentile Stellar RPC latency has exceeded 2 seconds for 5 minutes. Credential issuance and reward minting slow down."
+
+      # Stellar RPC p95 latency above 5 seconds
+      - alert: StellarRpcCriticalLatency
         expr: histogram_quantile(0.95, sum(rate(stellar_rpc_latency_seconds_bucket[5m])) by (le)) > 5
         for: 5m
         labels:
@@ -446,6 +466,26 @@ groups:
         annotations:
           summary: "Stellar RPC p95 latency above 5s"
           description: "95th percentile Stellar RPC latency has exceeded 5 seconds for 5 minutes."
+
+      # Stellar transaction failure rate above 1% over 10 minutes (#1542)
+      - alert: StellarTransactionFailureRate
+        expr: sum(rate(stellar_transactions_failed_total[10m])) / clamp_min(sum(rate(stellar_transactions_total[10m])), 1e-9) > 0.01
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Stellar transaction failure rate > 1%"
+          description: "Stellar transactions are failing at more than 1% over the last 10 minutes. Students may not be receiving credentials or rewards."
+
+      # Soroban RPC node unreachable (#1542)
+      - alert: StellarSorobanRpcUnreachable
+        expr: (up{job="stellar-soroban-rpc"} == 0) or (probe_success{job="stellar-soroban-rpc"} == 0) or (stellar_rpc_up{endpoint="soroban"} == 0)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Soroban RPC node is unreachable"
+          description: "The Soroban RPC endpoint has been unreachable for 2 minutes. All Soroban contract invocations fail until it recovers."
 
       # High heap memory usage
       - alert: HighHeapMemory
@@ -497,6 +537,8 @@ alerting:
 |---|---|---|---|
 | 5xx error rate | > 1% | > 5% | `http_requests_total` |
 | Stellar RPC p95 latency | > 2s | > 5s | `stellar_rpc_latency_seconds` |
+| Stellar transaction failure rate | — | > 1% over 10m | `stellar_transactions_failed_total` / `stellar_transactions_total` |
+| Soroban RPC reachability | — | unreachable for 2m | Prometheus `up` / `probe_success` / `stellar_rpc_up` |
 | Heap memory | > 120 MB | > 150 MB (health check fails) | `nodejs_heap_size_used_bytes` |
 | RSS memory | — | > 300 MB (health check fails) | `process_resident_memory_bytes` |
 | Event loop lag | > 100ms | > 500ms | `nodejs_eventloop_lag_seconds` |
