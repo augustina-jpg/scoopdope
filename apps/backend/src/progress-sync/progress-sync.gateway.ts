@@ -9,12 +9,16 @@ import {
   ConnectedSocket,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { JwtService } from '@nestjs/jwt';
-import { Logger } from '@nestjs/common';
+import {
+  Logger,
+  UnauthorizedException,
+  UseGuards,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { OnEvent } from '@nestjs/event-emitter';
 import { createAdapter } from '@socket.io/redis-adapter';
 import Redis from 'ioredis';
+import { WsJwtGuard, type AuthenticatedSocket } from '../auth/ws-jwt.guard';
 
 /** Maximum concurrent sessions per user */
 const MAX_SESSIONS_PER_USER = 5;
@@ -27,6 +31,7 @@ interface SyncProgressPayload {
 }
 
 @WebSocketGateway({ cors: { origin: '*' }, namespace: '/progress-sync' })
+@UseGuards(WsJwtGuard)
 export class ProgressSyncGateway
   implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
 {
@@ -37,8 +42,8 @@ export class ProgressSyncGateway
   private userSessions = new Map<string, Set<string>>();
 
   constructor(
-    private jwtService: JwtService,
     private configService: ConfigService,
+    private readonly wsJwtGuard: WsJwtGuard,
   ) {}
 
   afterInit(server: Server) {
@@ -54,16 +59,19 @@ export class ProgressSyncGateway
   }
 
   async handleConnection(client: Socket) {
-    const token = client.handshake.auth?.token as string | undefined;
-    if (!token) {
-      client.disconnect();
+    // Nest does not run guards for the connection hook, so the WsJwtGuard is
+    // invoked explicitly here. Only a validated JWT (same mechanism as the
+    // REST API) admits the socket, and the socket is bound to the single
+    // `progress:<userId>` room derived from the token subject (#1541).
+    let userId: string;
+    try {
+      userId = this.wsJwtGuard.authenticate(client).userId;
+    } catch (error) {
+      this.rejectUnauthorized(client, error);
       return;
     }
 
     try {
-      const payload = this.jwtService.verify<{ sub: string }>(token);
-      const userId = payload.sub;
-
       // Enforce max session limit per user
       if (!this.userSessions.has(userId)) {
         this.userSessions.set(userId, new Set());
@@ -80,8 +88,8 @@ export class ProgressSyncGateway
       }
 
       sessions.add(client.id);
-      // Store userId on the socket for disconnect cleanup
-      (client as any).userId = userId;
+      const authenticated = client as AuthenticatedSocket;
+      authenticated.data = { ...authenticated.data, userId };
 
       client.join(`progress:${userId}`);
       this.logger.debug(
@@ -95,12 +103,29 @@ export class ProgressSyncGateway
         maxSessions: MAX_SESSIONS_PER_USER,
       });
     } catch {
-      client.disconnect();
+      this.rejectUnauthorized(client, new UnauthorizedException('Invalid WebSocket credentials'));
     }
   }
 
+  /**
+   * Rejects an unauthenticated handshake with an explicit 401 signal before
+   * severing the socket, so clients can distinguish auth failures from
+   * transport drops (#1541).
+   */
+  private rejectUnauthorized(client: Socket, error: unknown): void {
+    const reason =
+      error instanceof UnauthorizedException
+        ? (error.message ?? 'Unauthorized')
+        : 'Unauthorized';
+    this.logger.warn(
+      `Rejecting unauthenticated progress-sync socket ${client.id}: ${reason}`,
+    );
+    client.emit('sync:error', { code: 401, statusCode: 401, message: reason });
+    client.disconnect(true);
+  }
+
   handleDisconnect(client: Socket) {
-    const userId = (client as any).userId as string | undefined;
+    const userId = (client as AuthenticatedSocket).data?.userId;
     if (userId) {
       const sessions = this.userSessions.get(userId);
       if (sessions) {
@@ -122,8 +147,13 @@ export class ProgressSyncGateway
     @ConnectedSocket() client: Socket,
     @MessageBody() payload: SyncProgressPayload,
   ): Promise<void> {
-    const userId = (client as any).userId as string | undefined;
-    if (!userId) return;
+    const userId = (client as AuthenticatedSocket).data?.userId;
+    if (!userId) {
+      // Only fully authenticated sockets can emit progress updates; the
+      // WsJwtGuard on the handler also enforces this (#1541).
+      client.emit('sync:error', { code: 401, statusCode: 401, message: 'Unauthorized' });
+      return;
+    }
 
     // Validate payload
     if (!payload?.courseId || typeof payload.progressPct !== 'number') {
