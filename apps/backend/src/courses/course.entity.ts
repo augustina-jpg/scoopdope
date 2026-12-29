@@ -3,6 +3,7 @@ import {
   PrimaryGeneratedColumn,
   Column,
   CreateDateColumn,
+  DeleteDateColumn,
   OneToMany,
   ManyToOne,
   JoinColumn,
@@ -194,6 +195,14 @@ export class Course {
 
   @CreateDateColumn()
   createdAt: Date;
+
+  /**
+   * Soft-delete timestamp. Set by softDelete/softRemove; null means the course
+   * is active. TypeORM auto-excludes rows where this is non-null in all
+   * standard find* calls when @DeleteDateColumn is in use.
+   */
+  @DeleteDateColumn({ name: 'deleted_at', nullable: true })
+  deletedAt: Date | null;
 
   /**
    * Whether the course is visible to students.

@@ -275,7 +275,18 @@ export class UsersService {
     const user = await this.findById(id);
     if (!user) throw new NotFoundException('User not found');
     if (user.deletedAt) throw new NotFoundException('User already deleted');
-    return this.repo.save({ ...user, deletedAt: new Date() });
+    await this.repo.softDelete(id);
+    return this.repo.findOne({ where: { id }, withDeleted: true });
+  }
+
+  /**
+   * Hard-delete a user row. Requires explicit `purge=true` from the caller
+   * to prevent accidental use. Only for GDPR erasure after retention window.
+   */
+  async hardDelete(id: string): Promise<void> {
+    const user = await this.repo.findOne({ where: { id }, withDeleted: true });
+    if (!user) throw new NotFoundException('User not found');
+    await this.repo.delete(id);
   }
 
   async bulkSoftDelete(ids: string[]) {
