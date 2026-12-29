@@ -57,6 +57,10 @@ const THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024;
 /** ISO 639-1 codes supported by the i18n system */
 const SUPPORTED_LANGUAGES = new Set(['en', 'fr', 'ar', 'es']);
 
+/** Default quiz retake policy values */
+const DEFAULT_MAX_ATTEMPTS = 3;
+const DEFAULT_COOLDOWN_HOURS = 24;
+
 @ApiTags('courses')
 @Controller('v1/courses')
 export class CoursesController {
@@ -221,6 +225,59 @@ export class CoursesController {
       throw new BadRequestException(
         'difficulty must be one of: beginner, intermediate, advanced',
       );
+    }
+    return normalized;
+  }
+
+  /**
+   * Validates a positive integer retake-policy field.
+   * Returns the default when the value is absent; throws 400 when invalid.
+   */
+  private parsePositiveInt(
+    value: unknown,
+    field: string,
+    defaultValue: number,
+  ): number {
+    if (value === undefined || value === null || value === '') {
+      return defaultValue;
+    }
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new BadRequestException(`${field} must be a positive integer`);
+    }
+    return parsed;
+  }
+
+  /**
+   * Normalizes quiz retake policy fields (`maxAttempts`, `cooldownHours`)
+   * on a create/update payload, applying defaults and validating values.
+   */
+  private normalizeRetakePolicy(data: any): any {
+    if (!data || typeof data !== 'object') {
+      return data;
+    }
+    const normalized = { ...data };
+    if (
+      normalized.maxAttempts !== undefined ||
+      normalized.max_attempts !== undefined
+    ) {
+      normalized.maxAttempts = this.parsePositiveInt(
+        normalized.maxAttempts ?? normalized.max_attempts,
+        'maxAttempts',
+        DEFAULT_MAX_ATTEMPTS,
+      );
+      delete normalized.max_attempts;
+    }
+    if (
+      normalized.cooldownHours !== undefined ||
+      normalized.cooldown_hours !== undefined
+    ) {
+      normalized.cooldownHours = this.parsePositiveInt(
+        normalized.cooldownHours ?? normalized.cooldown_hours,
+        'cooldownHours',
+        DEFAULT_COOLDOWN_HOURS,
+      );
+      delete normalized.cooldown_hours;
     }
     return normalized;
   }
@@ -390,7 +447,7 @@ export class CoursesController {
     @Body() data: any,
     @Request() req: { user?: { id: string; role: string } },
   ) {
-    const course = await this.coursesService.create(data);
+    const course = await this.coursesService.create(this.normalizeRetakePolicy(data));
     await this.auditService.log({
       userId: req.user?.id,
       action: AuditAction.COURSE_CREATE,
@@ -468,6 +525,48 @@ export class CoursesController {
     return { created: created.length, failed: errors.length, errors };
   }
 
+  @Post(':id/clone')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('admin', 'instructor')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Clone an existing course as a new draft',
+    description:
+      'Creates a deep copy of the course structure (modules, lessons, quizzes, attachments) as a new draft course. Enrollments, reviews, and analytics are not copied. The clone title is prefixed with "Copy of ".',
+  })
+  @ApiResponse({
+    status: 201,
+    description: 'Course cloned successfully; returns the new draft course ID',
+    schema: {
+      example: {
+        id: 'uuid',
+        title: 'Copy of Intro to Stellar',
+        status: 'draft',
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden - insufficient permissions' })
+  @ApiResponse({ status: 404, description: 'Course not found' })
+  async clone(
+    @Param('id') id: string,
+    @Request() req: { user?: { id: string; role: string } },
+  ) {
+    const cloned = await this.coursesService.clone(id, req.user);
+    await this.auditService.log({
+      userId: req.user?.id,
+      action: AuditAction.COURSE_CREATE,
+      entityType: 'course',
+      entityId: cloned?.id,
+      metadata: { title: cloned?.title, clonedFromId: id },
+    });
+    return {
+      id: cloned?.id,
+      title: cloned?.title,
+      status: cloned?.status ?? CourseStatus.DRAFT,
+    };
+  }
+
   @Post(':id/variants')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin', 'instructor')
@@ -503,7 +602,11 @@ export class CoursesController {
     if (!language) {
       throw new BadRequestException('language is required');
     }
-    const course = await this.coursesService.createVariant(id, { ...data, language }, req.user);
+    const course = await this.coursesService.createVariant(
+      id,
+      this.normalizeRetakePolicy({ ...data, language }),
+      req.user,
+    );
     await this.auditService.log({
       userId: req.user?.id,
       action: AuditAction.COURSE_CREATE,

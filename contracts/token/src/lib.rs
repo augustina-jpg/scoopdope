@@ -45,6 +45,8 @@ pub enum DataKey {
     VestingAnalytics,
     /// Whether the contract is paused.
     Paused,
+    /// Circulating supply key.
+    CirculatingSupply,
     /// Test-only tracked balance entry.
     #[cfg(test)]
     TrackedBalance(u32),
@@ -183,6 +185,19 @@ fn set_total_supply(env: &Env, amount: i128) {
     env.storage().instance().set(&DataKey::TotalSupply, &amount);
 }
 
+fn get_circulating_supply(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::CirculatingSupply)
+        .unwrap_or(0)
+}
+
+fn set_circulating_supply(env: &Env, amount: i128) {
+    env.storage()
+        .instance()
+        .set(&DataKey::CirculatingSupply, &amount);
+}
+
 fn get_allowance(env: &Env, owner: &Address, spender: &Address) -> i128 {
     env.storage()
         .instance()
@@ -257,6 +272,9 @@ impl TokenContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::TotalSupply, &0_i128);
+        env.storage()
+            .instance()
+            .set(&DataKey::CirculatingSupply, &0_i128);
     }
 
     // -------------------------------------------------------------------------
@@ -290,6 +308,44 @@ impl TokenContract {
             .instance()
             .get(&DataKey::TotalSupply)
             .unwrap_or(0)
+    }
+
+    /// Circulating supply = total supply minus tokens locked in vesting,
+    /// liquidity pool, and buyback reserve subsystems. Governance uses this
+    /// value as the quorum denominator.
+    pub fn circulating_supply(env: Env) -> i128 {
+        get_circulating_supply(&env)
+    }
+
+    /// Lock tokens held by a subsystem (vesting, liquidity pool, buyback
+    /// reserve). Decrements circulating supply. Admin only.
+    pub fn lock_tokens(env: Env, admin: Address, amount: i128) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can lock tokens");
+        assert!(amount > 0, "Amount must be positive");
+
+        let current = get_circulating_supply(&env);
+        let new_circulating = current.checked_sub(amount).expect("arithmetic overflow");
+        assert!(new_circulating >= 0, "Insufficient circulating supply");
+        set_circulating_supply(&env, new_circulating);
+    }
+
+    /// Unlock tokens previously locked by a subsystem. Increments circulating
+    /// supply. Admin only.
+    pub fn unlock_tokens(env: Env, admin: Address, amount: i128) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can unlock tokens");
+        assert!(amount > 0, "Amount must be positive");
+
+        let current = get_circulating_supply(&env);
+        let new_circulating = current.checked_add(amount).expect("arithmetic overflow");
+        assert!(
+            new_circulating <= get_total_supply(&env),
+            "Circulating supply exceeds total supply"
+        );
+        set_circulating_supply(&env, new_circulating);
     }
 
     // -------------------------------------------------------------------------
@@ -346,23 +402,8 @@ impl TokenContract {
         Self::sub_balance(&env, &from, amount);
         Self::sub_supply(&env, amount);
 
-        // Update burn stats
-        let mut stats: BurnStats = env
-            .storage()
-            .instance()
-            .get(&DataKey::BurnStats)
-            .unwrap_or(BurnStats {
-                total_burned: 0,
-                burn_count: 0,
-            });
-        stats.total_burned = stats
-            .total_burned
-            .checked_add(amount)
-            .expect("arithmetic overflow");
-        stats.burn_count = stats.burn_count.checked_add(1).expect("arithmetic overflow");
-        env.storage()
-            .instance()
-            .set(&DataKey::BurnStats, &stats);
+        // Update burn stats (also backs total_burned_all_time)
+        Self::record_burn(&env, amount);
 
         env.events()
             .publish((BURN, symbol_short!("from"), from), amount);
@@ -401,23 +442,8 @@ impl TokenContract {
         Self::sub_balance(&env, &from, amount);
         Self::sub_supply(&env, amount);
 
-        // Update burn stats
-        let mut stats: BurnStats = env
-            .storage()
-            .instance()
-            .get(&DataKey::BurnStats)
-            .unwrap_or(BurnStats {
-                total_burned: 0,
-                burn_count: 0,
-            });
-        stats.total_burned = stats
-            .total_burned
-            .checked_add(amount)
-            .expect("arithmetic overflow");
-        stats.burn_count = stats.burn_count.checked_add(1).expect("arithmetic overflow");
-        env.storage()
-            .instance()
-            .set(&DataKey::BurnStats, &stats);
+        // Update burn stats (also backs total_burned_all_time)
+        Self::record_burn(&env, amount);
 
         env.events()
             .publish((BURN, symbol_short!("from"), from), amount);
@@ -661,6 +687,16 @@ impl TokenContract {
                 total_burned: 0,
                 burn_count: 0,
             })
+    }
+
+    /// Cumulative amount of BST burned across all burn paths (burn, burn_from,
+    /// and buyback burns). Read-only view for transparency dashboards.
+    pub fn total_burned_all_time(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::BurnStats)
+            .map(|stats: BurnStats| stats.total_burned)
+            .unwrap_or(0)
     }
 
     // -------------------------------------------------------------------------
@@ -1160,6 +1196,13 @@ impl TokenContract {
         env.storage()
             .instance()
             .set(&DataKey::TotalSupply, &new_supply);
+
+        // Newly minted tokens are circulating unless explicitly locked.
+        let circulating = get_circulating_supply(env);
+        let new_circulating = circulating
+            .checked_add(amount)
+            .expect("arithmetic overflow");
+        set_circulating_supply(env, new_circulating);
     }
 
     fn sub_supply(env: &Env, amount: i128) {
@@ -1168,6 +1211,33 @@ impl TokenContract {
         env.storage()
             .instance()
             .set(&DataKey::TotalSupply, &new_supply);
+
+        // Burned tokens leave circulation; clamp at zero so locked tokens
+        // cannot drive circulating supply negative.
+        let circulating = get_circulating_supply(env);
+        let new_circulating = circulating.saturating_sub(amount);
+        set_circulating_supply(env, new_circulating);
+    }
+
+    /// Record a burn in `BurnStats`. `total_burned` is the single source of
+    /// truth for `total_burned_all_time`, so both stay in sync.
+    fn record_burn(env: &Env, amount: i128) {
+        let mut stats: BurnStats = env
+            .storage()
+            .instance()
+            .get(&DataKey::BurnStats)
+            .unwrap_or(BurnStats {
+                total_burned: 0,
+                burn_count: 0,
+            });
+        stats.total_burned = stats
+            .total_burned
+            .checked_add(amount)
+            .expect("arithmetic overflow");
+        stats.burn_count = stats.burn_count.checked_add(1).expect("arithmetic overflow");
+        env.storage()
+            .instance()
+            .set(&DataKey::BurnStats, &stats);
     }
 
     fn vested_amount(schedule: &VestingSchedule, current_ledger: u32) -> i128 {
@@ -1337,6 +1407,28 @@ mod tests {
         let user = Address::generate(&client.env);
         client.mint(&user, &100);
         client.burn(&user, &200);
+    }
+
+    #[test]
+    fn test_total_burned_all_time_tracks_all_burn_paths() {
+        let (_, client, _) = setup();
+        let owner = Address::generate(&client.env);
+        let spender = Address::generate(&client.env);
+        assert_eq!(client.total_burned_all_time(), 0);
+
+        client.mint(&owner, &1000);
+        client.burn(&owner, &100);
+        assert_eq!(client.total_burned_all_time(), 100);
+
+        client.approve(&owner, &spender, &500);
+        client.burn_from(&spender, &owner, &250);
+        assert_eq!(client.total_burned_all_time(), 350);
+
+        // Stays consistent with BurnStats.
+        let stats = client.get_burn_stats();
+        assert_eq!(stats.total_burned, 350);
+        assert_eq!(stats.burn_count, 2);
+        assert_eq!(client.total_supply(), 650);
     }
 
     // ---- Transfer -----------------------------------------------------------

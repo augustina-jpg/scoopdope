@@ -1,4 +1,11 @@
-import { Module, MiddlewareConsumer, NestModule, OnApplicationShutdown, Injectable } from '@nestjs/common';
+import {
+  Module,
+  MiddlewareConsumer,
+  NestModule,
+  OnApplicationShutdown,
+  OnApplicationBootstrap,
+  Injectable,
+} from '@nestjs/common';
 import { TypeOrmModule, InjectDataSource } from '@nestjs/typeorm';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { CacheModule } from '@nestjs/cache-manager';
@@ -26,11 +33,13 @@ import { Job } from './jobs/job.entity';
 // ── Modules ─────────────────────────────────────────────────────────────────────
 
 import { UsersModule } from './users/users.module';
+import { UserErasureModule } from './users/user-erasure.module';
 import { AuthModule } from './auth/auth.module';
 import { CoursesModule } from './courses/courses.module';
 import { EnrollmentsModule } from './enrollments/enrollments.module';
 import { CertificatesModule } from './certificates/certificates.module';
 import { ApiVersionModule } from './common/versioning';
+import { ChangelogModule } from './changelog/changelog.module';
 import { PayoutsModule } from './payouts/payouts.module';
 import { InstructorApplicationsModule } from './instructor-applications/instructor-applications.module';
 import { AssignmentsModule } from './assignments/assignments.module';
@@ -52,11 +61,13 @@ import { validationSchema } from './config/validation.schema';
 
 import { RateLimitModule } from './rate-limit/rate-limit.module';
 import { UserRateLimitGuard } from './rate-limit/user-rate-limit.guard';
+import { DifferentiatedRateLimitGuard } from './rate-limit/differentiated-rate-limit.guard';
 import { AccessControlModule } from './access-control/access-control.module';
 import { BatchModule } from './batch/batch.module';
 import { ImportExportModule } from './import-export/import-export.module';
 import { ScormModule } from './import-export/scorm/scorm.module';
 import { CollaborationModule } from './collaboration/collaboration.module';
+import { StudyGroupsModule } from './study-groups/study-groups.module';
 import { JobsModule } from './jobs/jobs.module';
 import { AuthLoggerMiddleware } from './auth/auth-logger.middleware';
 import { CsrfMiddleware } from './common/middleware/csrf.middleware';
@@ -69,6 +80,29 @@ const BODY_SIZE_LIMIT = '1mb';
 
 // Bounded shutdown timeout so the process cannot hang indefinitely.
 const SHUTDOWN_TIMEOUT_MS = 10_000;
+
+// Minimum length (in characters) required for the JWT signing secret.
+const JWT_SECRET_MIN_LENGTH = 32;
+
+// Known weak/default placeholders that must never be used in any environment.
+const WEAK_JWT_SECRETS = new Set(['changeme', 'secret', 'jwt_secret', 'default']);
+
+export const JWT_SECRET_ERROR_MESSAGE =
+  'JWT_SECRET must be at least 32 characters and not a default value. Run: openssl rand -hex 32';
+
+/**
+ * Validates that the configured JWT secret is strong enough to be used.
+ * Throws an Error describing how to generate a strong secret otherwise.
+ */
+export function assertStrongJwtSecret(jwtSecret: string | undefined | null): void {
+  if (
+    !jwtSecret ||
+    jwtSecret.trim().length < JWT_SECRET_MIN_LENGTH ||
+    WEAK_JWT_SECRETS.has(jwtSecret.trim().toLowerCase())
+  ) {
+    throw new Error(JWT_SECRET_ERROR_MESSAGE);
+  }
+}
 
 @Injectable()
 export class GracefulShutdownService implements OnApplicationShutdown {
@@ -139,6 +173,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
       inject: [ConfigService],
     }),
     UsersModule,
+    UserErasureModule,
     AuthModule,
     CoursesModule,
     EnrollmentsModule,
@@ -163,6 +198,7 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     CdnModule,
     AccessControlModule,
     CollaborationModule,
+    StudyGroupsModule,
     RateLimitModule,
     AuditModule,
     DownloadsModule,
@@ -182,18 +218,30 @@ export class GracefulShutdownService implements OnApplicationShutdown {
     ApiVersionModule,
     MonitoringModule,
     ApiDocsModule,
+    ChangelogModule,
   ],
   providers: [
     {
       provide: APP_GUARD,
       useClass: UserRateLimitGuard,
     },
+    {
+      provide: APP_GUARD,
+      useClass: DifferentiatedRateLimitGuard,
+    },
     IpAllowlistGuard,
     GracefulShutdownService,
     ContractTtlService,
   ],
+  exports: [UserErasureModule],
 })
-export class AppModule implements NestModule {
+export class AppModule implements NestModule, OnApplicationBootstrap {
+  constructor(private readonly configService: ConfigService) {}
+
+  onApplicationBootstrap(): void {
+    assertStrongJwtSecret(this.configService.get<string>('JWT_SECRET'));
+  }
+
   configure(consumer: MiddlewareConsumer) {
     consumer
       .apply(

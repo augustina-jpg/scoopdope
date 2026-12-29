@@ -11,6 +11,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Not, IsNull, In, MoreThanOrEqual } from 'typeorm';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { OnEvent } from '@nestjs/event-emitter';
 import { Certificate } from './certificate.entity';
 import { Enrollment } from '../enrollments/enrollment.entity';
@@ -65,6 +66,7 @@ export class CertificatesService {
     private stellarService: StellarService,
     private readonly configService: ConfigService = new ConfigService(),
     private readonly jobsService: JobsService = new JobsService(),
+    private readonly eventEmitter: EventEmitter2 = new EventEmitter2(),
   ) {}
 
   // ── Event-driven trigger ──────────────────────────────────────────────────
@@ -348,7 +350,17 @@ export class CertificatesService {
         `User ${userId} has no stellarPublicKey — certificate stored off-chain only`,
       );
       certificate.status = 'minted';
-      return this.certificatesRepository.save(certificate);
+      const savedOffChain = await this.certificatesRepository.save(certificate);
+      this.emitCertificateEvent('certificate.issued', {
+        certificateId: savedOffChain.id,
+        userId,
+        courseId,
+        certificateHash,
+        recipientPublicKey: null,
+        transactionHash: null,
+        onChain: false,
+      });
+      return savedOffChain;
     }
 
     try {
@@ -365,6 +377,16 @@ export class CertificatesService {
       this.logger.log(
         `Certificate minted on-chain — user=${userId} course=${courseId} tx=${txHash}`,
       );
+
+      this.emitCertificateEvent('certificate.issued', {
+        certificateId: certificate.id,
+        userId,
+        courseId,
+        certificateHash,
+        recipientPublicKey,
+        transactionHash: txHash,
+        onChain: true,
+      });
     } catch (error: unknown) {
       const errorMessage = redactErrorMessage(error);
       this.logger.error(
@@ -497,6 +519,82 @@ export class CertificatesService {
   }
 
   /**
+   * Revokes every certificate belonging to a user (used by the GDPR
+   * right-to-erasure flow, where the student withdraws consent to hold the
+   * credential).
+   *
+   * For each certificate that has not already been revoked:
+   *  1. If it was minted on-chain, invoke the Soroban revocation call.
+   *  2. Mark the row as revoked (`revokedAt`, `revocationReason`, `status`).
+   *
+   * Failures on individual certificates are logged and collected in the
+   * returned summary so the caller can decide whether to retry; they never
+   * abort the whole batch.
+   */
+  async revokeCertificatesForUser(
+    userId: string,
+    reason = 'gdpr_erasure',
+  ): Promise<{
+    total: number;
+    revoked: number;
+    alreadyRevoked: number;
+    failed: number;
+    revokedCertificateIds: string[];
+    failedCertificateIds: string[];
+  }> {
+    const certificates = await this.certificatesRepository.find({
+      where: { userId },
+      order: { issuedAt: 'DESC' },
+    });
+
+    const summary = {
+      total: certificates.length,
+      revoked: 0,
+      alreadyRevoked: 0,
+      failed: 0,
+      revokedCertificateIds: [] as string[],
+      failedCertificateIds: [] as string[],
+    };
+
+    for (const certificate of certificates) {
+      if (certificate.revokedAt) {
+        summary.alreadyRevoked += 1;
+        continue;
+      }
+
+      try {
+        if (certificate.stellarTransactionId) {
+          await this.stellarService.revokeCertificate(
+            certificate.certificateHash,
+            reason,
+          );
+        }
+
+        certificate.revokedAt = new Date();
+        certificate.revocationReason = reason;
+        certificate.status = 'revoked';
+        await this.certificatesRepository.save(certificate);
+
+        summary.revoked += 1;
+        summary.revokedCertificateIds.push(certificate.id);
+
+        this.logger.log(
+          `Certificate revoked for user=${userId} certificate=${certificate.id} reason=${reason}`,
+        );
+      } catch (err: unknown) {
+        summary.failed += 1;
+        summary.failedCertificateIds.push(certificate.id);
+        this.logger.error(
+          `Failed to revoke certificate=${certificate.id} for user=${userId}: ${redactErrorMessage(err)}`,
+          redactStackTrace(err),
+        );
+      }
+    }
+
+    return summary;
+  }
+
+  /**
    * Returns all certificates belonging to a user, including course and
    * learning-path relations. Used by the GDPR data export to serialise the
    * user's certificates into a JSON file.
@@ -626,6 +724,33 @@ export class CertificatesService {
     );
 
     return lessons.every((lesson) => completedLessonIds.has(lesson.id));
+  }
+
+  /**
+   * Emits a domain event describing the outcome of a certificate issuance so
+   * observers (e.g. the E2E suite) can confirm the certificate contract was
+   * invoked without reaching into private state. Emission failures are logged
+   * and never break issuance.
+   */
+  private emitCertificateEvent(
+    event: string,
+    payload: {
+      certificateId: string;
+      userId: string;
+      courseId: string;
+      certificateHash: string;
+      recipientPublicKey: string | null;
+      transactionHash: string | null;
+      onChain: boolean;
+    },
+  ): void {
+    try {
+      this.eventEmitter.emit(event, payload);
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Failed to emit ${event} for certificate=${payload.certificateId}: ${redactErrorMessage(err)}`,
+      );
+    }
   }
 
   private toCertificateResponse(certificate: Certificate): Certificate & {
