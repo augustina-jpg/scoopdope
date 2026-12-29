@@ -11,9 +11,12 @@ import {
   UseGuards,
   Header,
   Request,
+  Res,
   UploadedFile,
   UseInterceptors,
   BadRequestException,
+  ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { CoursesService } from './courses.service';
@@ -36,6 +39,7 @@ import { ScheduleCourseDto } from './dto/schedule-course.dto';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../audit/audit-log.entity';
 import { CourseStatus } from './course.entity';
+import { ScormService } from '../import-export/scorm.service';
 
 /** Allowed MIME types for course thumbnails */
 const THUMBNAIL_MIME_TYPES = new Set([
@@ -53,12 +57,17 @@ const THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024;
 /** ISO 639-1 codes supported by the i18n system */
 const SUPPORTED_LANGUAGES = new Set(['en', 'fr', 'ar', 'es']);
 
+/** Default quiz retake policy values */
+const DEFAULT_MAX_ATTEMPTS = 3;
+const DEFAULT_COOLDOWN_HOURS = 24;
+
 @ApiTags('courses')
 @Controller('v1/courses')
 export class CoursesController {
   constructor(
     private coursesService: CoursesService,
     private auditService: AuditService,
+    private scormService: ScormService,
   ) {}
 
   @Get()
@@ -94,6 +103,30 @@ export class CoursesController {
       'Filter by ISO 639-1 language code (en, fr, ar, es). Returns only courses whose content is in the requested language.',
   })
   @ApiQuery({
+    name: 'price',
+    required: false,
+    enum: ['free', 'paid'],
+    description: 'Filter by price: "free" returns only courses with price_usd = 0',
+  })
+  @ApiQuery({
+    name: 'difficulty',
+    required: false,
+    enum: ['beginner', 'intermediate', 'advanced'],
+    description: 'Filter by difficulty level',
+  })
+  @ApiQuery({
+    name: 'rating_min',
+    required: false,
+    type: Number,
+    description: 'Minimum average rating (0-5)',
+  })
+  @ApiQuery({
+    name: 'duration_max',
+    required: false,
+    type: Number,
+    description: 'Maximum course duration in hours',
+  })
+  @ApiQuery({
     name: 'categoryId',
     required: false,
     description: 'Filter by category UUID',
@@ -124,7 +157,53 @@ export class CoursesController {
     return this.coursesService.findAll({
       ...query,
       language: this.normalizeLanguage(query.language),
+      difficulty: this.parseDifficulty(query.difficulty),
+      price: this.parsePrice(query.price),
+      rating_min: this.parseRatingMin(query.rating_min),
+      duration_max: this.parseDurationMax(query.duration_max),
     });
+  }
+
+  /**
+   * Validates the optional `price` query param. Accepts "free" or "paid".
+   */
+  private parsePrice(price?: string): 'free' | 'paid' | undefined {
+    if (price === undefined || price === null || price === '') {
+      return undefined;
+    }
+    const normalized = String(price).trim().toLowerCase();
+    if (normalized !== 'free' && normalized !== 'paid') {
+      throw new BadRequestException('price must be one of: free, paid');
+    }
+    return normalized;
+  }
+
+  /**
+   * Validates the optional `rating_min` query param (0-5).
+   */
+  private parseRatingMin(rating?: string | number): number | undefined {
+    if (rating === undefined || rating === null || rating === '') {
+      return undefined;
+    }
+    const value = Number(rating);
+    if (!Number.isFinite(value) || value < 0 || value > 5) {
+      throw new BadRequestException('rating_min must be a number between 0 and 5');
+    }
+    return value;
+  }
+
+  /**
+   * Validates the optional `duration_max` query param (hours, >= 0).
+   */
+  private parseDurationMax(duration?: string | number): number | undefined {
+    if (duration === undefined || duration === null || duration === '') {
+      return undefined;
+    }
+    const value = Number(duration);
+    if (!Number.isFinite(value) || value < 0) {
+      throw new BadRequestException('duration_max must be a non-negative number');
+    }
+    return value;
   }
 
   /**
@@ -146,6 +225,59 @@ export class CoursesController {
       throw new BadRequestException(
         'difficulty must be one of: beginner, intermediate, advanced',
       );
+    }
+    return normalized;
+  }
+
+  /**
+   * Validates a positive integer retake-policy field.
+   * Returns the default when the value is absent; throws 400 when invalid.
+   */
+  private parsePositiveInt(
+    value: unknown,
+    field: string,
+    defaultValue: number,
+  ): number {
+    if (value === undefined || value === null || value === '') {
+      return defaultValue;
+    }
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new BadRequestException(`${field} must be a positive integer`);
+    }
+    return parsed;
+  }
+
+  /**
+   * Normalizes quiz retake policy fields (`maxAttempts`, `cooldownHours`)
+   * on a create/update payload, applying defaults and validating values.
+   */
+  private normalizeRetakePolicy(data: any): any {
+    if (!data || typeof data !== 'object') {
+      return data;
+    }
+    const normalized = { ...data };
+    if (
+      normalized.maxAttempts !== undefined ||
+      normalized.max_attempts !== undefined
+    ) {
+      normalized.maxAttempts = this.parsePositiveInt(
+        normalized.maxAttempts ?? normalized.max_attempts,
+        'maxAttempts',
+        DEFAULT_MAX_ATTEMPTS,
+      );
+      delete normalized.max_attempts;
+    }
+    if (
+      normalized.cooldownHours !== undefined ||
+      normalized.cooldown_hours !== undefined
+    ) {
+      normalized.cooldownHours = this.parsePositiveInt(
+        normalized.cooldownHours ?? normalized.cooldown_hours,
+        'cooldownHours',
+        DEFAULT_COOLDOWN_HOURS,
+      );
+      delete normalized.cooldown_hours;
     }
     return normalized;
   }
@@ -185,6 +317,30 @@ export class CoursesController {
     enum: ['en', 'fr', 'ar', 'es'],
     description: 'Filter by ISO 639-1 language code (en, fr, ar, es)',
   })
+  @ApiQuery({
+    name: 'price',
+    required: false,
+    enum: ['free', 'paid'],
+    description: 'Filter by price: "free" returns only courses with price_usd = 0',
+  })
+  @ApiQuery({
+    name: 'difficulty',
+    required: false,
+    enum: ['beginner', 'intermediate', 'advanced'],
+    description: 'Filter by difficulty level',
+  })
+  @ApiQuery({
+    name: 'rating_min',
+    required: false,
+    type: Number,
+    description: 'Minimum average rating (0-5)',
+  })
+  @ApiQuery({
+    name: 'duration_max',
+    required: false,
+    type: Number,
+    description: 'Maximum course duration in hours',
+  })
   @ApiResponse({ status: 200, description: 'Ranked, paginated course search results' })
   search(@Query() query: CourseQueryDto) {
     return this.coursesService.search(
@@ -192,6 +348,12 @@ export class CoursesController {
       query.page,
       query.limit,
       this.normalizeLanguage(query.language),
+      {
+        price: this.parsePrice(query.price),
+        difficulty: this.parseDifficulty(query.difficulty),
+        rating_min: this.parseRatingMin(query.rating_min),
+        duration_max: this.parseDurationMax(query.duration_max),
+      },
     );
   }
 
@@ -285,7 +447,7 @@ export class CoursesController {
     @Body() data: any,
     @Request() req: { user?: { id: string; role: string } },
   ) {
-    const course = await this.coursesService.create(data);
+    const course = await this.coursesService.create(this.normalizeRetakePolicy(data));
     await this.auditService.log({
       userId: req.user?.id,
       action: AuditAction.COURSE_CREATE,
@@ -363,6 +525,48 @@ export class CoursesController {
     return { created: created.length, failed: errors.length, errors };
   }
 
+  @Post(':id/clone')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('admin', 'instructor')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Clone an existing course as a new draft',
+    description:
+      'Creates a deep copy of the course structure (modules, lessons, quizzes, attachments) as a new draft course. Enrollments, reviews, and analytics are not copied. The clone title is prefixed with "Copy of ".',
+  })
+  @ApiResponse({
+    status: 201,
+    description: 'Course cloned successfully; returns the new draft course ID',
+    schema: {
+      example: {
+        id: 'uuid',
+        title: 'Copy of Intro to Stellar',
+        status: 'draft',
+      },
+    },
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden - insufficient permissions' })
+  @ApiResponse({ status: 404, description: 'Course not found' })
+  async clone(
+    @Param('id') id: string,
+    @Request() req: { user?: { id: string; role: string } },
+  ) {
+    const cloned = await this.coursesService.clone(id, req.user);
+    await this.auditService.log({
+      userId: req.user?.id,
+      action: AuditAction.COURSE_CREATE,
+      entityType: 'course',
+      entityId: cloned?.id,
+      metadata: { title: cloned?.title, clonedFromId: id },
+    });
+    return {
+      id: cloned?.id,
+      title: cloned?.title,
+      status: cloned?.status ?? CourseStatus.DRAFT,
+    };
+  }
+
   @Post(':id/variants')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles('admin', 'instructor')
@@ -398,7 +602,11 @@ export class CoursesController {
     if (!language) {
       throw new BadRequestException('language is required');
     }
-    const course = await this.coursesService.createVariant(id, { ...data, language }, req.user);
+    const course = await this.coursesService.createVariant(
+      id,
+      this.normalizeRetakePolicy({ ...data, language }),
+      req.user,
+    );
     await this.auditService.log({
       userId: req.user?.id,
       action: AuditAction.COURSE_CREATE,
@@ -407,6 +615,42 @@ export class CoursesController {
       metadata: { title: course?.title, language, variantOfId: id },
     });
     return course;
+  }
+
+  @Get(':id/export/scorm')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Export a course as a SCORM 2004 package (.zip)' })
+  @ApiResponse({ status: 200, description: 'SCORM 2004 package (.zip)' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden - not the course owner' })
+  @ApiResponse({ status: 404, description: 'Course not found' })
+  async exportScorm(
+    @Param('id') id: string,
+    @Request() req: { user?: { id: string; role: string } },
+    @Res() res: any,
+  ) {
+    const course = await this.coursesService.findOne(id);
+    if (!course) {
+      throw new NotFoundException('Course not found');
+    }
+    const isAdmin = req.user?.role === 'admin';
+    const isOwner = !!req.user?.id && course.instructorId === req.user.id;
+    if (!isAdmin && !isOwner) {
+      throw new ForbiddenException('You do not own this course');
+    }
+
+    const zip = await this.scormService.exportCourse(course);
+    const safeName = String(course.title ?? 'course')
+      .replace(/[^a-zA-Z0-9-_]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'course';
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeName}-scorm2004.zip"`,
+    );
+    res.send(zip);
   }
 
   @Patch(':id/publish')

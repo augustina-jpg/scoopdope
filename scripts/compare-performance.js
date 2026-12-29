@@ -7,6 +7,14 @@ const currentFile = process.argv[2];
 const baselineFile = process.argv[3];
 const updateBaseline = process.argv.includes('--update-baseline');
 
+// Contract instruction-budget mode flags.
+const contractMode = process.argv.includes('--contracts');
+const updatePerformanceDocs = process.argv.includes('--update-performance-docs');
+const performanceDocsRoot = (() => {
+  const idx = process.argv.indexOf('--performance-docs-root');
+  return idx !== -1 && process.argv[idx + 1] ? process.argv[idx + 1] : null;
+})();
+
 if (!currentFile || !fs.existsSync(currentFile)) {
   console.error('Usage: compare-performance.js <current.json> <baseline.json> [--update-baseline]');
   process.exit(1);
@@ -19,6 +27,12 @@ const baseline = baselineFile && fs.existsSync(baselineFile)
 
 // Maximum allowed regression (as a fraction) before the comparison fails CI.
 const REGRESSION_THRESHOLD = 0.20;
+
+// Soroban per-transaction instruction budget. A function may consume at most
+// 50% of this budget before CI fails.
+const INSTRUCTION_BUDGET = 100000000;
+const INSTRUCTION_BUDGET_THRESHOLD = 0.5;
+const MAX_ALLOWED_INSTRUCTIONS = Math.floor(INSTRUCTION_BUDGET * INSTRUCTION_BUDGET_THRESHOLD);
 
 // Determine whether the current run contains at least one successful (200) response.
 // This guards against wrong-path (all-404) runs being recorded as a new baseline.
@@ -61,6 +75,18 @@ if (successfulResponses <= 0) {
   process.exit(1);
 }
 
+// Scenarios that carry extra Stellar-specific metrics (queue depth, error rate)
+// in addition to latency. These fields are surfaced in the comparison output.
+const STELLAR_SCENARIOS = ['course-completion'];
+
+function pickNumber(...values) {
+  for (const value of values) {
+    if (typeof value === 'number' && isFinite(value)) {
+      return value;
+    }
+  }
+  return null;
+}
 // Normalize a results document into a flat map of scenario -> { p95, ... }.
 // Supports both a flat `metrics` object and a `scenarios` object where each
 // scenario carries its own metrics (e.g. { scenarios: { browse: { p95: 123 } } }).
@@ -75,10 +101,28 @@ function extractScenarios(result) {
     Object.keys(result.scenarios).forEach(name => {
       const scenario = result.scenarios[name] || {};
       const metrics = scenario.metrics || scenario;
-      scenarios[name] = {
+      const entry = {
         p95: typeof metrics.p95 === 'number' ? metrics.p95 : null,
         metrics,
       };
+
+      if (STELLAR_SCENARIOS.includes(name)) {
+        entry.queue_depth = pickNumber(
+          metrics.stellar_queue_depth,
+          metrics.queue_depth,
+          metrics.max_queue_depth,
+          scenario.stellar_queue_depth,
+          scenario.queue_depth
+        );
+        entry.error_rate = pickNumber(
+          metrics.error_rate,
+          metrics.errorRate,
+          scenario.error_rate,
+          scenario.errorRate
+        );
+      }
+
+      scenarios[name] = entry;
     });
   }
 
@@ -95,7 +139,338 @@ function extractScenarios(result) {
     });
   }
 
+  // Top-level Stellar queue-depth / error-rate fields for the course-completion
+  // scenario (e.g. emitted by scripts/load-tests/course-completion.js).
+  if (!scenarios['course-completion']) {
+    const queueDepth = pickNumber(
+      result.stellar_queue_depth,
+      result.queue_depth,
+      result.max_queue_depth
+    );
+    const errorRate = pickNumber(result.error_rate, result.errorRate);
+    if (queueDepth !== null || errorRate !== null) {
+      scenarios['course-completion'] = {
+        p95: null,
+        metrics: {},
+        queue_depth: queueDepth,
+        error_rate: errorRate,
+      };
+    }
+  } else if (STELLAR_SCENARIOS.includes('course-completion')) {
+    const entry = scenarios['course-completion'];
+    if (entry.queue_depth === null || entry.queue_depth === undefined) {
+      entry.queue_depth = pickNumber(
+        result.stellar_queue_depth,
+        result.queue_depth,
+        result.max_queue_depth
+      );
+    }
+    if (entry.error_rate === null || entry.error_rate === undefined) {
+      entry.error_rate = pickNumber(result.error_rate, result.errorRate);
+    }
+  }
+
   return scenarios;
+}
+
+function formatMs(value) {
+  return typeof value === 'number' ? `${value.toFixed(2)} ms` : 'n/a';
+}
+
+function formatPercent(value) {
+  if (typeof value !== 'number' || !isFinite(value)) {
+    return 'n/a';
+  }
+  const sign = value > 0 ? '+' : '';
+  return `${sign}${value.toFixed(2)}%`;
+}
+
+function formatInstructions(value) {
+  if (typeof value !== 'number' || !isFinite(value)) {
+    return 'n/a';
+  }
+  return value.toLocaleString('en-US');
+}
+
+// ---------------------------------------------------------------------------
+// Contract instruction-usage benchmark mode
+// ---------------------------------------------------------------------------
+
+// Normalize the benchmark JSON produced by scripts/benchmark-contracts.sh.
+// Expected shape (tolerant of variations):
+// {
+//   "contracts": {
+//     "<contract>": {
+//       "functions": {
+//         "<fn>": { "instructions": 12345, "cpu_insns": ..., "mem_bytes": ... }
+//       }
+//     }
+//   }
+// }
+// Also supports a flat list: { "results": [ { "contract": "...", "function": "...", "instructions": N } ] }
+function extractContractBenchmarks(result) {
+  const contracts = {};
+
+  if (!result || typeof result !== 'object') {
+    return contracts;
+  }
+
+  const addEntry = (contractName, fnName, entry) => {
+    if (!contractName || !fnName) {
+      return;
+    }
+    if (!contracts[contractName]) {
+      contracts[contractName] = { functions: {} };
+    }
+    const instructions = typeof entry.instructions === 'number'
+      ? entry.instructions
+      : (typeof entry.cpu_insns === 'number' ? entry.cpu_insns : null);
+    contracts[contractName].functions[fnName] = {
+      instructions,
+      cpu_insns: typeof entry.cpu_insns === 'number' ? entry.cpu_insns : instructions,
+      mem_bytes: typeof entry.mem_bytes === 'number' ? entry.mem_bytes : null,
+    };
+  };
+
+  if (result.contracts && typeof result.contracts === 'object') {
+    Object.keys(result.contracts).forEach(contractName => {
+      const contract = result.contracts[contractName] || {};
+      const functions = contract.functions || contract;
+      Object.keys(functions).forEach(fnName => {
+        const entry = functions[fnName];
+        if (entry && typeof entry === 'object') {
+          addEntry(contractName, fnName, entry);
+        }
+      });
+    });
+  }
+
+  if (Array.isArray(result.results)) {
+    result.results.forEach(entry => {
+      if (entry && typeof entry === 'object') {
+        addEntry(entry.contract, entry.function, entry);
+      }
+    });
+  }
+
+  return contracts;
+}
+
+function buildContractComparison(currentBenchmarks, baselineBenchmarks) {
+  const comparison = {
+    timestamp: new Date().toISOString(),
+    instruction_budget: INSTRUCTION_BUDGET,
+    threshold_percent: INSTRUCTION_BUDGET_THRESHOLD * 100,
+    max_allowed_instructions: MAX_ALLOWED_INSTRUCTIONS,
+    contracts: {},
+    violations: [],
+  };
+
+  Object.keys(currentBenchmarks).forEach(contractName => {
+    const currentFns = currentBenchmarks[contractName].functions;
+    const baselineFns = baselineBenchmarks[contractName]
+      ? baselineBenchmarks[contractName].functions
+      : {};
+
+    const contractResult = { functions: {}, violations: [] };
+
+    Object.keys(currentFns).forEach(fnName => {
+      const currentEntry = currentFns[fnName];
+      const baselineEntry = baselineFns[fnName] || null;
+
+      const currentInstructions = currentEntry.instructions;
+      const baselineInstructions = baselineEntry ? baselineEntry.instructions : null;
+
+      const budgetPercent = typeof currentInstructions === 'number'
+        ? (currentInstructions / INSTRUCTION_BUDGET) * 100
+        : null;
+
+      const exceedsThreshold = typeof currentInstructions === 'number'
+        ? currentInstructions > MAX_ALLOWED_INSTRUCTIONS
+        : false;
+
+      const changePercent = baselineInstructions && baselineInstructions > 0 && typeof currentInstructions === 'number'
+        ? ((currentInstructions - baselineInstructions) / baselineInstructions) * 100
+        : null;
+
+      const regressed = baselineInstructions && baselineInstructions > 0 && typeof currentInstructions === 'number'
+        ? currentInstructions > baselineInstructions * (1 + REGRESSION_THRESHOLD)
+        : false;
+
+      contractResult.functions[fnName] = {
+        baseline_instructions: baselineInstructions,
+        current_instructions: currentInstructions,
+        budget_percent: budgetPercent,
+        change_percent: changePercent,
+        exceeds_threshold: exceedsThreshold,
+        regressed,
+      };
+
+      if (exceedsThreshold) {
+        contractResult.violations.push(fnName);
+        comparison.violations.push(`${contractName}.${fnName}`);
+      }
+    });
+
+    comparison.contracts[contractName] = contractResult;
+  });
+
+  return comparison;
+}
+
+function buildContractMarkdown(comparison) {
+  const lines = [];
+  lines.push('## Contract Instruction Usage Benchmarks');
+  lines.push('');
+  lines.push(`Generated: ${comparison.timestamp}`);
+  lines.push('');
+  lines.push(
+    `Per-transaction instruction budget: ${formatInstructions(comparison.instruction_budget)}. ` +
+    `Threshold: ${comparison.threshold_percent.toFixed(0)}% ` +
+    `(${formatInstructions(comparison.max_allowed_instructions)} instructions).`
+  );
+  lines.push('');
+
+  const contractNames = Object.keys(comparison.contracts);
+  if (contractNames.length === 0) {
+    lines.push('_No contract benchmark results were found._');
+  } else {
+    contractNames.forEach(contractName => {
+      const contract = comparison.contracts[contractName];
+      lines.push(`### ${contractName}`);
+      lines.push('');
+      lines.push('| Function | Baseline Instructions | Current Instructions | % of Budget | Change | Status |');
+      lines.push('| --- | --- | --- | --- | --- | --- |');
+      Object.keys(contract.functions).forEach(fnName => {
+        const fn = contract.functions[fnName];
+        let status = '✅ OK';
+        if (fn.exceeds_threshold) {
+          status = '❌ Exceeds 50% budget';
+        } else if (fn.regressed) {
+          status = '⚠️ Regression';
+        }
+        lines.push(
+          `| ${fnName} | ${formatInstructions(fn.baseline_instructions)} | ` +
+          `${formatInstructions(fn.current_instructions)} | ` +
+          `${typeof fn.budget_percent === 'number' ? fn.budget_percent.toFixed(2) + '%' : 'n/a'} | ` +
+          `${formatPercent(fn.change_percent)} | ${status} |`
+        );
+      });
+      lines.push('');
+    });
+  }
+
+  if (comparison.violations.length > 0) {
+    lines.push(
+      `**FAILED:** ${comparison.violations.length} function(s) exceed ` +
+      `${comparison.threshold_percent.toFixed(0)}% of the instruction budget: ` +
+      `${comparison.violations.join(', ')}.`
+    );
+  } else {
+    lines.push(
+      `All functions within the ${comparison.threshold_percent.toFixed(0)}% instruction-budget threshold.`
+    );
+  }
+
+  return lines.join('\n') + '\n';
+}
+
+function buildPerformanceDoc(contractName, contractComparison) {
+  const lines = [];
+  lines.push(`# ${contractName} Performance`);
+  lines.push('');
+  lines.push('This document records the instruction usage of each contract function, measured by');
+  lines.push('`scripts/benchmark-contracts.sh` against a local Soroban node.');
+  lines.push('');
+  lines.push(`- Per-transaction instruction budget: ${formatInstructions(INSTRUCTION_BUDGET)}`);
+  lines.push(`- Alert threshold: ${(INSTRUCTION_BUDGET_THRESHOLD * 100).toFixed(0)}% of budget (${formatInstructions(MAX_ALLOWED_INSTRUCTIONS)} instructions)`);
+  lines.push(`- Last benchmarked: ${contractComparison.timestamp}`);
+  lines.push('');
+  lines.push('## Per-function instruction costs');
+  lines.push('');
+  lines.push('| Function | Instructions | % of Budget | Status |');
+  lines.push('| --- | --- | --- | --- |');
+  Object.keys(contractComparison.functions).forEach(fnName => {
+    const fn = contractComparison.functions[fnName];
+    const status = fn.exceeds_threshold ? '❌ Exceeds 50% budget' : '✅ OK';
+    lines.push(
+      `| ${fnName} | ${formatInstructions(fn.current_instructions)} | ` +
+      `${typeof fn.budget_percent === 'number' ? fn.budget_percent.toFixed(2) + '%' : 'n/a'} | ${status} |`
+    );
+  });
+  lines.push('');
+  lines.push('## Re-running benchmarks');
+  lines.push('');
+  lines.push('```bash');
+  lines.push('./scripts/benchmark-contracts.sh');
+  lines.push('```');
+  lines.push('');
+  return lines.join('\n');
+}
+
+if (contractMode) {
+  const currentBenchmarks = extractContractBenchmarks(current);
+  const baselineBenchmarks = extractContractBenchmarks(baseline);
+  const contractComparison = buildContractComparison(currentBenchmarks, baselineBenchmarks);
+  contractComparison.markdown = buildContractMarkdown(contractComparison);
+
+  if (updateBaseline) {
+    if (!baselineFile) {
+      console.error('ERROR: --update-baseline requires a baseline file path.');
+      process.exit(1);
+    }
+    const baselineDir = path.dirname(baselineFile);
+    if (baselineDir && !fs.existsSync(baselineDir)) {
+      fs.mkdirSync(baselineDir, { recursive: true });
+    }
+    fs.writeFileSync(baselineFile, JSON.stringify(current, null, 2) + '\n');
+    console.error(`Baseline updated: ${baselineFile}`);
+  }
+
+  if (updatePerformanceDocs) {
+    const root = performanceDocsRoot || process.cwd();
+    Object.keys(contractComparison.contracts).forEach(contractName => {
+      const contractDir = path.join(root, contractName);
+      if (!fs.existsSync(contractDir)) {
+        fs.mkdirSync(contractDir, { recursive: true });
+      }
+      const docPath = path.join(contractDir, 'PERFORMANCE.md');
+      fs.writeFileSync(docPath, buildPerformanceDoc(contractName, contractComparison.contracts[contractName]));
+      console.error(`Updated ${docPath}`);
+    });
+  }
+
+  process.stdout.write(JSON.stringify(contractComparison, null, 2) + '\n');
+
+  if (process.argv.includes('--markdown')) {
+    process.stdout.write('\n' + contractComparison.markdown);
+  }
+
+  if (contractComparison.violations.length > 0) {
+    console.error(
+      `ERROR: ${contractComparison.violations.length} contract function(s) exceed ` +
+      `${contractComparison.threshold_percent.toFixed(0)}% of the instruction budget: ` +
+      `${contractComparison.violations.join(', ')}.`
+    );
+    process.exit(1);
+  }
+
+  process.exit(0);
+}
+
+// ---------------------------------------------------------------------------
+// Load test performance comparison mode (default)
+// ---------------------------------------------------------------------------
+
+const successfulResponses = countSuccessfulResponses(current);
+
+if (successfulResponses <= 0) {
+  console.error(
+    'ERROR: Current performance results contain no successful (200) responses. ' +
+    'This usually indicates the load tests targeted the wrong API path (e.g. missing /api/v1 prefix). ' +
+    'Refusing to compare or update the baseline.'
+  );
+  process.exit(1);
 }
 
 const currentScenarios = extractScenarios(current);
@@ -114,7 +489,7 @@ const comparison = {
 Object.keys(current.metrics || {}).forEach(metric => {
   const currentValue = current.metrics[metric];
   const baselineValue = baseline?.metrics?.[metric] || currentValue;
-  
+
   comparison.metrics[metric] = {
     baseline: baselineValue,
     current: currentValue,
@@ -136,14 +511,42 @@ Object.keys(currentScenarios).forEach(name => {
     ? currentP95 > baselineP95 * (1 + REGRESSION_THRESHOLD)
     : false;
 
-  comparison.scenarios[name] = {
+  const scenarioEntry = {
     baseline_p95: baselineP95,
     current_p95: currentP95,
     change_percent: changePercent,
     regressed,
   };
 
-  if (regressed) {
+  // Include Stellar queue-depth and error-rate metrics for stellar scenarios.
+  if (STELLAR_SCENARIOS.includes(name)) {
+    const currentQueueDepth = currentScenarios[name].queue_depth;
+    const baselineQueueDepth = baselineScenarios[name] ? baselineScenarios[name].queue_depth : null;
+    const currentErrorRate = currentScenarios[name].error_rate;
+    const baselineErrorRate = baselineScenarios[name] ? baselineScenarios[name].error_rate : null;
+
+    scenarioEntry.baseline_queue_depth = baselineQueueDepth ?? null;
+    scenarioEntry.current_queue_depth = currentQueueDepth ?? null;
+    scenarioEntry.baseline_error_rate = baselineErrorRate ?? null;
+    scenarioEntry.current_error_rate = currentErrorRate ?? null;
+
+    // Flag a regression when the error rate exceeds the 1% acceptance threshold
+    // or grows beyond the regression threshold relative to baseline.
+    const errorRateRegressed =
+      typeof currentErrorRate === 'number' &&
+      (currentErrorRate > 0.01 ||
+        (typeof baselineErrorRate === 'number' &&
+          baselineErrorRate > 0 &&
+          currentErrorRate > baselineErrorRate * (1 + REGRESSION_THRESHOLD)));
+
+    if (errorRateRegressed && !regressed) {
+      scenarioEntry.regressed = true;
+    }
+  }
+
+  comparison.scenarios[name] = scenarioEntry;
+
+  if (scenarioEntry.regressed) {
     comparison.regressions.push(name);
   }
 });
@@ -158,6 +561,17 @@ function formatPercent(value) {
   }
   const sign = value > 0 ? '+' : '';
   return `${sign}${value.toFixed(2)}%`;
+}
+
+function formatRate(value) {
+  if (typeof value !== 'number' || !isFinite(value)) {
+    return 'n/a';
+  }
+  return `${(value * 100).toFixed(2)}%`;
+}
+
+function formatCount(value) {
+  return typeof value === 'number' && isFinite(value) ? String(value) : 'n/a';
 }
 
 function buildMarkdown(comparison) {
@@ -180,6 +594,23 @@ function buildMarkdown(comparison) {
         `| ${name} | ${formatMs(s.baseline_p95)} | ${formatMs(s.current_p95)} | ${formatPercent(s.change_percent)} | ${status} |`
       );
     });
+
+    // Stellar-specific metrics (queue depth, error rate) for course-completion.
+    const stellarNames = scenarioNames.filter(name => STELLAR_SCENARIOS.includes(name));
+    if (stellarNames.length > 0) {
+      lines.push('');
+      lines.push('### Stellar Transaction Metrics');
+      lines.push('');
+      lines.push('| Scenario | Baseline queue depth | Current queue depth | Baseline error rate | Current error rate |');
+      lines.push('| --- | --- | --- | --- | --- |');
+      stellarNames.forEach(name => {
+        const s = comparison.scenarios[name];
+        lines.push(
+          `| ${name} | ${formatCount(s.baseline_queue_depth)} | ${formatCount(s.current_queue_depth)} | ` +
+          `${formatRate(s.baseline_error_rate)} | ${formatRate(s.current_error_rate)} |`
+        );
+      });
+    }
   }
 
   lines.push('');

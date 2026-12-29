@@ -65,6 +65,9 @@ export interface UpdateCourseDto {
   isPublished?: boolean;
 }
 
+/** Price filter for course search */
+export type CoursePriceFilter = 'free' | 'paid';
+
 /**
  * Query parameters for filtering and paginating courses.
  */
@@ -74,6 +77,14 @@ export interface CourseQueryDto {
   language?: CourseLanguage;
   status?: CourseStatus;
   instructorId?: string;
+  /** Filter by price: free (price_usd = 0) or paid (price_usd > 0) */
+  price?: CoursePriceFilter;
+  /** Alias for `level`, used by the search filter panel */
+  difficulty?: CourseLevel;
+  /** Minimum average rating (inclusive), e.g. 4.0 */
+  rating_min?: number;
+  /** Maximum course duration in hours (inclusive) */
+  duration_max?: number;
   page?: number;
   limit?: number;
   sortBy?: 'createdAt' | 'title' | 'averageRating';
@@ -125,6 +136,8 @@ export interface PrerequisiteStatus {
   courseId: string;
   title: string;
   completed: boolean;
+  /** Completion threshold (0–100) that must be met for this prerequisite set */
+  requiredPct: number;
 }
 
 /**
@@ -133,4 +146,10 @@ export interface PrerequisiteStatus {
 export interface CoursePrerequisitesResponse {
   allSatisfied: boolean;
   prerequisites: PrerequisiteStatus[];
+  /** Number of prerequisites the learner has completed */
+  completedCount: number;
+  /** Total number of prerequisites for the course */
+  totalCount: number;
+  /** Completion threshold (0–100) required to enroll */
+  requiredPct: number;
 }

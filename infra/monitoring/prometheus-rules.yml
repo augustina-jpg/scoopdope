@@ -83,10 +83,114 @@ groups:
           summary: "No recommendations served"
           description: "No recommendation requests in the last 2 hours."
 
+  - name: scoopdope-slo-recording
+    interval: 30s
+    rules:
+      - record: job:http_requests_total:rate5m
+        expr: sum(rate(http_requests_total[5m])) by (job)
+
+      - record: job:http_error_requests_total:rate5m
+        expr: sum(rate(http_requests_total{status_code=~"5.."}[5m])) by (job)
+
+      - record: job:http_requests_total:rate1h
+        expr: sum(rate(http_requests_total[1h])) by (job)
+
+      - record: job:http_error_requests_total:rate1h
+        expr: sum(rate(http_requests_total{status_code=~"5.."}[1h])) by (job)
+
+      - record: job:slo_availability_ratio:7d
+        expr: |
+          1 - (
+            sum(rate(http_requests_total{status_code=~"5.."}[7d]))
+            /
+            sum(rate(http_requests_total[7d]))
+          )
+
+      - record: job:slo_availability_ratio:30d
+        expr: |
+          1 - (
+            sum(rate(http_requests_total{status_code=~"5.."}[30d]))
+            /
+            sum(rate(http_requests_total[30d]))
+          )
+
+      - record: job:slo_latency_ratio:7d
+        expr: |
+          sum(rate(http_request_duration_seconds_bucket{le="0.3"}[7d]))
+          /
+          sum(rate(http_request_duration_seconds_count[7d]))
+
+      - record: job:slo_latency_ratio:30d
+        expr: |
+          sum(rate(http_request_duration_seconds_bucket{le="0.3"}[30d]))
+          /
+          sum(rate(http_request_duration_seconds_count[30d]))
+
+      - record: job:slo_availability_error_budget_burn_rate:1h
+        expr: |
+          (
+            sum(rate(http_requests_total{status_code=~"5.."}[1h]))
+            /
+            sum(rate(http_requests_total[1h]))
+          ) / 0.005
+
+      - record: job:slo_latency_error_budget_burn_rate:1h
+        expr: |
+          (
+            1 - (
+              sum(rate(http_request_duration_seconds_bucket{le="0.3"}[1h]))
+              /
+              sum(rate(http_request_duration_seconds_count[1h]))
+            )
+          ) / 0.05
+
+  - name: scoopdope-slo-alerts
+    interval: 30s
+    rules:
+      - alert: AvailabilitySLOBreach
+        expr: job:slo_availability_ratio:7d < 0.995
+        for: 10m
+        labels:
+          severity: critical
+          page: "true"
+        annotations:
+          summary: "Availability SLO breached ({{ $value | humanizePercentage }} over 7d)"
+          description: "7-day availability is below the 99.5% SLO target."
+
+      - alert: LatencySLOBreach
+        expr: job:slo_latency_ratio:7d < 0.95
+        for: 10m
+        labels:
+          severity: critical
+          page: "true"
+        annotations:
+          summary: "Latency SLO breached ({{ $value | humanizePercentage }} under 300ms over 7d)"
+          description: "Fewer than 95% of requests completed within 300ms over the last 7 days."
+
+      - alert: AvailabilityErrorBudgetBurnRateHigh
+        expr: job:slo_availability_error_budget_burn_rate:1h > 2
+        for: 5m
+        labels:
+          severity: critical
+          page: "true"
+        annotations:
+          summary: "Availability error budget burning at {{ $value }}x normal rate"
+          description: "Availability error budget burn rate exceeds 2x the normal rate; paging on-call."
+
+      - alert: LatencyErrorBudgetBurnRateHigh
+        expr: job:slo_latency_error_budget_burn_rate:1h > 2
+        for: 5m
+        labels:
+          severity: critical
+          page: "true"
+        annotations:
+          summary: "Latency error budget burning at {{ $value }}x normal rate"
+          description: "Latency error budget burn rate exceeds 2x the normal rate; paging on-call."
+
   - name: scoopdope-stellar
     interval: 30s
     rules:
-      - alert: StellarRpcDegraded
+      - alert: StellarRpcHighLatency
         expr: |
           histogram_quantile(0.95,
             sum(rate(stellar_rpc_latency_seconds_bucket[5m])) by (le)
@@ -95,10 +199,10 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Stellar RPC latency degraded (p95 > 2s)"
-          description: "Stellar RPC 95th percentile latency is {{ $value }}s."
+          summary: "Stellar RPC p95 latency exceeds 2s"
+          description: "Stellar RPC 95th percentile latency has been above 2 seconds for 5 minutes. Credential issuance and reward minting will slow down."
 
-      - alert: StellarRpcHighLatency
+      - alert: StellarRpcCriticalLatency
         expr: |
           histogram_quantile(0.95,
             sum(rate(stellar_rpc_latency_seconds_bucket[5m])) by (le)
@@ -108,7 +212,31 @@ groups:
           severity: critical
         annotations:
           summary: "Stellar RPC p95 latency above 5s"
-          description: "Stellar RPC 95th percentile latency has exceeded 5 seconds for 5 minutes."
+          description: "Stellar RPC 95th percentile latency has exceeded 5 seconds for 5 minutes. On-chain writes are effectively stalled."
+
+      - alert: StellarTransactionFailureRate
+        expr: |
+          sum(rate(stellar_transactions_failed_total[10m]))
+          /
+          clamp_min(sum(rate(stellar_transactions_total[10m])), 1e-9) > 0.01
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Stellar transaction failure rate > 1%"
+          description: "Stellar transactions are failing at {{ $value | humanizePercentage }} over the last 10 minutes. Students may not be receiving credentials or rewards."
+
+      - alert: StellarSorobanRpcUnreachable
+        expr: |
+          (up{job="stellar-soroban-rpc"} == 0)
+            or (probe_success{job="stellar-soroban-rpc"} == 0)
+            or (stellar_rpc_up{endpoint="soroban"} == 0)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Soroban RPC node is unreachable"
+          description: "The Soroban RPC endpoint has been unreachable for 2 minutes (probe up = 0). All Soroban contract invocations will fail until it recovers."
 
       - alert: StellarRpcErrors
         expr: rate(stellar_rpc_latency_seconds_count{status=~"error|timeout"}[5m]) > 0

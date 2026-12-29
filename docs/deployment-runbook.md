@@ -57,6 +57,7 @@ Complete every item before touching production. Check off as you go.
 | `DATABASE_HOST` / `PORT` / `USER` / `PASSWORD` / `NAME` | PostgreSQL connection |
 | `REDIS_URL` | `redis://host:6379` |
 | `JWT_SECRET` | Min 64 chars, random |
+| `MFA_ENCRYPTION_KEY` | `openssl rand -hex 32`; set before running migrations, and keep `ENCRYPTION_KEY` unchanged for that run |
 | `STELLAR_NETWORK` | Must be `mainnet` |
 | `STELLAR_SECRET_KEY` | Mainnet issuer keypair |
 | `SOROBAN_RPC_URL` | `https://soroban.stellar.org` |
@@ -484,6 +485,8 @@ Key metrics to verify are healthy post-deploy:
 |---|---|
 | `http_requests_total` (5xx rate) | < 1% |
 | `stellar_rpc_latency_seconds` p95 | < 2s |
+| `stellar_transactions_failed_total` / `stellar_transactions_total` (10m) | < 1% |
+| `stellar_rpc_up{endpoint="soroban"}` | `1` |
 | `nodejs_eventloop_lag_seconds` | < 100ms |
 | `process_resident_memory_bytes` | Stable (not growing) |
 | `credential_issued_total` | Incrementing normally |
@@ -507,6 +510,18 @@ groups:
         for: 5m
         annotations:
           summary: "Stellar RPC p95 latency above 2s"
+
+      - alert: StellarTransactionFailureRate
+        expr: sum(rate(stellar_transactions_failed_total[10m])) / clamp_min(sum(rate(stellar_transactions_total[10m])), 1e-9) > 0.01
+        for: 10m
+        annotations:
+          summary: "Stellar transaction failure rate above 1%"
+
+      - alert: StellarSorobanRpcUnreachable
+        expr: (up{job="stellar-soroban-rpc"} == 0) or (probe_success{job="stellar-soroban-rpc"} == 0) or (stellar_rpc_up{endpoint="soroban"} == 0)
+        for: 2m
+        annotations:
+          summary: "Soroban RPC node is unreachable"
 
       - alert: BackendDown
         expr: up{job="scoopdope-backend"} == 0

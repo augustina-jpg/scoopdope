@@ -10,18 +10,31 @@ export const openApiSpec = {
   openapi: '3.0.3',
   info: {
     title: 'Backend API',
-    description: 'OpenAPI documentation for the backend REST API.',
+    description: [
+      'OpenAPI documentation for the backend REST API.',
+      '',
+      'For a full integration walkthrough — including authentication (JWT login and token refresh), error handling and retry guidance, webhook signature verification, Stellar wallet linking, rate limiting, versioning and a curl quickstart — see the API Integration Guide: `docs/api-integration-guide.md`.',
+      '',
+      'Conventions:',
+      '- Authentication: send `Authorization: Bearer <accessToken>` on every protected endpoint. Access tokens are short-lived; refresh them with the refresh token flow described in the integration guide.',
+      '- Errors: non-2xx responses return a JSON body with `statusCode`, `message` and `error`. Retry only on `429` and `5xx` responses, honouring the `Retry-After` header when present.',
+      '- Webhooks: outgoing deliveries are signed; verify the signature before processing the payload. Failed deliveries are retried with exponential backoff (1 min, 5 min, 15 min, 1 h, 4 h) and dead-lettered after 5 attempts.',
+      '- Rate limiting: watch the `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` response headers and back off exponentially when a `429` is returned.',
+    ].join('\n'),
     version: '1.0.0',
   },
   servers: [{ url: '/api', description: 'API base path' }],
   tags: [
     { name: 'Lessons', description: 'Lesson management endpoints' },
+    { name: 'Courses', description: 'Course catalogue endpoints' },
+    { name: 'Credentials', description: 'Credential verification endpoints' },
     { name: 'Forums', description: 'Forum thread endpoints' },
     { name: 'Payments', description: 'Payment and invoice endpoints' },
     { name: 'Referrals', description: 'Referral program endpoints' },
     { name: 'Webhooks', description: 'Outgoing webhook delivery endpoints' },
     { name: 'FeatureFlags', description: 'Feature flag evaluation endpoints' },
   ],
+  security: [{ bearerAuth: [] }],
   paths: {
     '/forums/threads': {
       get: {
@@ -56,7 +69,14 @@ export const openApiSpec = {
               },
             },
           },
-          '400': { description: 'Invalid cursor or limit' },
+          '400': {
+            description: 'Invalid cursor or limit',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ValidationError' },
+              },
+            },
+          },
         },
       },
     },
@@ -93,7 +113,14 @@ export const openApiSpec = {
               },
             },
           },
-          '400': { description: 'Invalid language code' },
+          '400': {
+            description: 'Invalid language code',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ValidationError' },
+              },
+            },
+          },
         },
       },
     },
@@ -125,7 +152,14 @@ export const openApiSpec = {
               },
             },
           },
-          '404': { description: 'Credential not found' },
+          '404': {
+            description: 'Credential not found',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ErrorResponse' },
+              },
+            },
+          },
         },
       },
     },
@@ -152,7 +186,14 @@ export const openApiSpec = {
               },
             },
           },
-          '404': { description: 'Payment not found' },
+          '404': {
+            description: 'Payment not found',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ErrorResponse' },
+              },
+            },
+          },
         },
       },
     },
@@ -172,7 +213,14 @@ export const openApiSpec = {
               },
             },
           },
-          '401': { description: 'Unauthenticated' },
+          '401': {
+            description: 'Unauthenticated',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ErrorResponse' },
+              },
+            },
+          },
         },
       },
     },
@@ -200,8 +248,22 @@ export const openApiSpec = {
               },
             },
           },
-          '400': { description: 'Invalid payload' },
-          '401': { description: 'Unauthenticated' },
+          '400': {
+            description: 'Invalid payload',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ValidationError' },
+              },
+            },
+          },
+          '401': {
+            description: 'Unauthenticated',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ErrorResponse' },
+              },
+            },
+          },
         },
       },
     },
@@ -242,7 +304,22 @@ export const openApiSpec = {
               },
             },
           },
-          '401': { description: 'Unauthenticated' },
+          '400': {
+            description: 'Invalid query parameters',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ValidationError' },
+              },
+            },
+          },
+          '401': {
+            description: 'Unauthenticated',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ErrorResponse' },
+              },
+            },
+          },
         },
       },
     },
@@ -262,7 +339,14 @@ export const openApiSpec = {
               },
             },
           },
-          '401': { description: 'Unauthenticated' },
+          '401': {
+            description: 'Unauthenticated',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ErrorResponse' },
+              },
+            },
+          },
         },
       },
     },
@@ -307,7 +391,14 @@ export const openApiSpec = {
               },
             },
           },
-          '400': { description: 'Invalid lesson payload' },
+          '400': {
+            description: 'Invalid lesson payload',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ValidationError' },
+              },
+            },
+          },
         },
       },
     },
@@ -333,13 +424,54 @@ export const openApiSpec = {
               },
             },
           },
-          '404': { description: 'Lesson not found' },
+          '404': {
+            description: 'Lesson not found',
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/ErrorResponse' },
+              },
+            },
+          },
         },
       },
     },
   },
   components: {
+    securitySchemes: {
+      bearerAuth: {
+        type: 'http',
+        scheme: 'bearer',
+        bearerFormat: 'JWT',
+        description:
+          'Short-lived JWT access token. Send as `Authorization: Bearer <accessToken>`.',
+      },
+    },
     schemas: {
+      ErrorResponse: {
+        type: 'object',
+        properties: {
+          statusCode: { type: 'integer' },
+          message: { type: 'string' },
+          error: { type: 'string' },
+        },
+        required: ['statusCode', 'message'],
+      },
+      ValidationError: {
+        type: 'object',
+        properties: {
+          statusCode: { type: 'integer', example: 400 },
+          message: {
+            oneOf: [
+              { type: 'string' },
+              { type: 'array', items: { type: 'string' } },
+            ],
+            description:
+              'Validation failure message(s). With the global ValidationPipe, this is a list of constraint violations.',
+          },
+          error: { type: 'string', example: 'Bad Request' },
+        },
+        required: ['statusCode', 'message'],
+      },
       Course: {
         type: 'object',
         properties: {
@@ -407,6 +539,7 @@ export const openApiSpec = {
       },
       CreateLessonDto: {
         type: 'object',
+        additionalProperties: false,
         properties: {
           title: { type: 'string' },
           url: { type: 'string', format: 'uri' },
@@ -481,6 +614,7 @@ export const openApiSpec = {
       },
       ValidateReferralDto: {
         type: 'object',
+        additionalProperties: false,
         properties: {
           code: { type: 'string' },
         },

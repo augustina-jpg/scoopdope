@@ -18,7 +18,10 @@ import { RolesGuard } from './roles.guard';
 import { PasswordResetToken } from './password-reset-token.entity';
 import { RefreshToken } from './refresh-token.entity';
 import { ApiKey } from './api-key.entity';
+import { AccountUnlockToken } from './account-unlock-token.entity';
+import { IpFailureTracker } from './ip-failure-tracker.service';
 import { EncryptionService } from '../common/encryption.service';
+import { MfaEncryptionService } from './mfa-encryption.service';
 import { ApiKeyStrategy } from './api-key.strategy';
 import { ApiKeyAuthGuard } from './api-key-auth.guard';
 import { AuditModule } from '../audit/audit.module';
@@ -41,7 +44,7 @@ import { UserDeactivationModule } from '../user-deactivation/user-deactivation.m
         limit: 5,
       },
     ]),
-    TypeOrmModule.forFeature([PasswordResetToken, RefreshToken, ApiKey]),
+    TypeOrmModule.forFeature([PasswordResetToken, RefreshToken, ApiKey, AccountUnlockToken]),
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -56,18 +59,20 @@ import { UserDeactivationModule } from '../user-deactivation/user-deactivation.m
     TokenService,
     SessionService,
     MfaService,
+    MfaEncryptionService,
     OAuthService,
     StellarAuthService,
     JwtStrategy,
     JwtAuthGuard,
     RolesGuard,
     EncryptionService,
+    IpFailureTracker,
     ApiKeyStrategy,
     ApiKeyAuthGuard,
     GoogleStrategy,
     MicrosoftStrategy,
   ],
   controllers: [AuthController],
-  exports: [JwtModule, JwtAuthGuard, RolesGuard, ApiKeyAuthGuard, EncryptionService],
+  exports: [JwtModule, JwtAuthGuard, RolesGuard, ApiKeyAuthGuard, EncryptionService, IpFailureTracker],
 })
 export class AuthModule {}

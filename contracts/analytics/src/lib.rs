@@ -27,6 +27,8 @@ pub enum DataKey {
     StudentMilestones(Address, Symbol), // (student, course) → Vec<u32> (achieved milestones)
     Revocation(Address, Symbol), // (student, course) → RevocationRecord
     RevokedCredentials(Address), // persistent: Vec<Symbol> — revoked courses per student
+    CallerWhitelist,             // instance: Vec<Address> — authorised cross-contract callers
+    PendingWhitelist,            // instance: Vec<Address> — proposed whitelist awaiting governance approval
 }
 
 // =============================================================================
@@ -97,6 +99,14 @@ impl AnalyticsContract {
     // Admin
     // -------------------------------------------------------------------------
 
+    /// Initialize the contract and set the initial admin.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `admin`: The address that will be granted admin privileges.
+    ///
+    /// # Panics
+    /// Panics if the contract has already been initialized.
     pub fn initialize(env: Env, admin: Address) {
         assert!(
             !env.storage().instance().has(&DataKey::Admin),
@@ -104,16 +114,115 @@ impl AnalyticsContract {
         );
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        // Cross-contract callers must be explicitly whitelisted by the admin.
+        let whitelist: Vec<Address> = vec![&env];
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &whitelist);
     }
 
+    // -------------------------------------------------------------------------
+    // Cross-contract caller whitelist
+    // -------------------------------------------------------------------------
+
+    /// Returns the current list of authorised cross-contract callers.
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| vec![&env])
+    }
+
+    /// Propose a new caller whitelist. Only the admin may propose; the change
+    /// does not take effect until approved through governance.
+    pub fn propose_caller_whitelist(env: Env, admin: Address, callers: Vec<Address>) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can propose whitelist");
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingWhitelist, &callers);
+    }
+
+    /// Apply a previously proposed caller whitelist. This is the governance
+    /// entry point: the caller must be the admin (acting on behalf of a passed
+    /// governance proposal) and a proposal must exist.
+    pub fn apply_caller_whitelist(env: Env, governance: Address) {
+        governance.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(
+            governance == stored_admin,
+            "Whitelist update requires governance"
+        );
+        let pending: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingWhitelist)
+            .expect("No pending whitelist proposal");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &pending);
+        env.storage().instance().remove(&DataKey::PendingWhitelist);
+    }
+
+    /// Assert that `caller` is on the cross-contract caller whitelist.
+    fn require_whitelisted_caller(env: &Env, caller: &Address) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(
+            allowed_callers.contains(caller),
+            "Caller not authorised"
+        );
+    }
+
+    /// Transfer admin privileges to a new address.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `new_admin`: The address that will become the new admin.
+    ///
+    /// # Panics
+    /// Panics if the current admin has not authorized the call.
     pub fn set_admin(env: Env, new_admin: Address) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &new_admin);
     }
 
+    /// Get the current admin address.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    ///
+    /// # Returns
+    /// The address of the current admin.
     pub fn get_admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    /// Extend the TTL of the contract's instance storage and all critical
+    /// persistent entries (progress records and student-course indexes).
+    /// Callable by the admin on a scheduled basis to prevent data loss.
+    pub fn extend_ttl(env: Env, threshold: u32, extend_to: u32) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        env.storage().instance().extend_ttl(threshold, extend_to);
+
+        // Extend TTL of the instance-level aggregate entries.
+        for key in [
+            DataKey::TotalStudents,
+            DataKey::TotalCourses,
+            DataKey::CompletionStats,
+            DataKey::TopPerformers,
+        ] {
+            if env.storage().instance().has(&key) {
+                env.storage().instance().extend_ttl(threshold, extend_to);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -122,6 +231,17 @@ impl AnalyticsContract {
 
     /// Record or update a student's course progress.
     /// Callable by the student themselves OR the admin.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `caller`: The address authorizing the call (must be the student or the admin).
+    /// - `student`: The student whose progress is being recorded.
+    /// - `course_id`: The identifier of the course.
+    /// - `progress_pct`: The progress percentage, in the range 0-100.
+    ///
+    /// # Panics
+    /// Panics if `caller` is neither the student nor the admin, or if
+    /// `progress_pct` is greater than 100.
     pub fn record_progress(
         env: Env,
         caller: Address,
@@ -187,6 +307,15 @@ impl AnalyticsContract {
     }
 
     /// Reset a student's progress for a specific course (admin only).
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `admin`: The admin address authorizing the reset.
+    /// - `student`: The student whose progress is being reset.
+    /// - `course_id`: The identifier of the course to reset.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin.
     pub fn reset_progress(env: Env, admin: Address, student: Address, course_id: Symbol) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -218,6 +347,14 @@ impl AnalyticsContract {
     // -------------------------------------------------------------------------
 
     /// Get a student's progress for a specific course.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student to look up.
+    /// - `course_id`: The identifier of the course.
+    ///
+    /// # Returns
+    /// `Some(ProgressRecord)` if a record exists, otherwise `None`.
     pub fn get_progress(env: Env, student: Address, course_id: Symbol) -> Option<ProgressRecord> {
         let key = DataKey::Progress(student, course_id);
         let record = env.storage().persistent().get(&key)?;
@@ -228,6 +365,13 @@ impl AnalyticsContract {
     }
 
     /// Get all progress records for a student via the secondary index.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student whose progress records are returned.
+    ///
+    /// # Returns
+    /// A vector of all `ProgressRecord`s for the student (empty if none exist).
     pub fn get_all_progress(env: Env, student: Address) -> Vec<ProgressRecord> {
         let index_key = DataKey::StudentCourses(student.clone());
         let courses: Vec<Symbol> = match env.storage().persistent().get(&index_key) {
@@ -259,6 +403,16 @@ impl AnalyticsContract {
 
     /// Revoke a credential for a student's course (admin only).
     /// Panics if no progress/credential record exists for the (student, course) pair.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `admin`: The admin address authorizing the revocation.
+    /// - `student`: The student whose credential is revoked.
+    /// - `course_id`: The identifier of the course.
+    /// - `reason`: A short symbol describing the revocation reason.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin or if the credential does not exist.
     pub fn revoke(env: Env, admin: Address, student: Address, course_id: Symbol, reason: Symbol) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -307,6 +461,14 @@ impl AnalyticsContract {
     }
 
     /// Returns true if the credential for (student, course) has been revoked.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student to check.
+    /// - `course_id`: The identifier of the course.
+    ///
+    /// # Returns
+    /// `true` if a revocation record exists for the pair, otherwise `false`.
     pub fn is_revoked(env: Env, student: Address, course_id: Symbol) -> bool {
         let key = DataKey::Revocation(student, course_id);
         let revoked = env.storage().persistent().has(&key);
@@ -319,6 +481,14 @@ impl AnalyticsContract {
     }
 
     /// Get the revocation record for (student, course), if any.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student to look up.
+    /// - `course_id`: The identifier of the course.
+    ///
+    /// # Returns
+    /// `Some(RevocationRecord)` if the credential was revoked, otherwise `None`.
     pub fn get_revocation(
         env: Env,
         student: Address,
@@ -333,6 +503,13 @@ impl AnalyticsContract {
     }
 
     /// Get all revoked course ids for a student via the secondary index.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student whose revoked courses are returned.
+    ///
+    /// # Returns
+    /// A vector of revoked course identifiers (empty if none exist).
     pub fn get_revoked_credentials(env: Env, student: Address) -> Vec<Symbol> {
         let index_key = DataKey::RevokedCredentials(student);
         match env.storage().persistent().get(&index_key) {
@@ -387,6 +564,16 @@ impl AnalyticsContract {
             .extend_ttl(&milestone_key, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
+    /// Get a specific milestone record for a student's course.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student to look up.
+    /// - `course_id`: The identifier of the course.
+    /// - `milestone_pct`: The milestone percentage (25, 50, 75 or 100).
+    ///
+    /// # Returns
+    /// `Some(MilestoneRecord)` if the milestone was achieved, otherwise `None`.
     pub fn get_milestone(
         env: Env,
         student: Address,
@@ -401,6 +588,15 @@ impl AnalyticsContract {
         Some(record)
     }
 
+    /// Get all milestone percentages achieved by a student for a course.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student to look up.
+    /// - `course_id`: The identifier of the course.
+    ///
+    /// # Returns
+    /// A vector of achieved milestone percentages (empty if none exist).
     pub fn get_achieved_milestones(env: Env, student: Address, course_id: Symbol) -> Vec<u32> {
         let key = DataKey::StudentMilestones(student, course_id);
         match env.storage().persistent().get(&key) {
@@ -418,6 +614,13 @@ impl AnalyticsContract {
     // Analytics Aggregation
     // -------------------------------------------------------------------------
 
+    /// Get the total number of students tracked by the contract.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    ///
+    /// # Returns
+    /// The total student count, or `0` if not yet set.
     pub fn get_total_students(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -425,6 +628,13 @@ impl AnalyticsContract {
             .unwrap_or(0)
     }
 
+    /// Get the total number of courses tracked by the contract.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    ///
+    /// # Returns
+    /// The total course count, or `0` if not yet set.
     pub fn get_total_courses(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -432,6 +642,13 @@ impl AnalyticsContract {
             .unwrap_or(0)
     }
 
+    /// Get the aggregated completion statistics.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    ///
+    /// # Returns
+    /// The stored `CompletionStats`, or zeroed stats if none have been computed.
     pub fn get_completion_stats(env: Env) -> CompletionStats {
         env.storage()
             .instance()
@@ -442,24 +659,56 @@ impl AnalyticsContract {
             })
     }
 
+    /// Get the statistics for a specific day.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `day`: The day index to look up.
+    ///
+    /// # Returns
+    /// `Some(TimeBasedStats)` if statistics exist for that day, otherwise `None`.
     pub fn get_daily_stats(env: Env, day: u64) -> Option<TimeBasedStats> {
         env.storage()
             .instance()
             .get(&DataKey::DailyStats(day))
     }
 
+    /// Get the statistics for a specific week.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `week`: The week index to look up.
+    ///
+    /// # Returns
+    /// `Some(TimeBasedStats)` if statistics exist for that week, otherwise `None`.
     pub fn get_weekly_stats(env: Env, week: u64) -> Option<TimeBasedStats> {
         env.storage()
             .instance()
             .get(&DataKey::WeeklyStats(week))
     }
 
+    /// Get the statistics for a specific month.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `month`: The month index to look up.
+    ///
+    /// # Returns
+    /// `Some(TimeBasedStats)` if statistics exist for that month, otherwise `None`.
     pub fn get_monthly_stats(env: Env, month: u64) -> Option<TimeBasedStats> {
         env.storage()
             .instance()
             .get(&DataKey::MonthlyStats(month))
     }
 
+    /// Get the top performing students, up to the given limit.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `limit`: The maximum number of performers to return.
+    ///
+    /// # Returns
+    /// A vector containing at most `limit` `TopPerformer` entries.
     pub fn get_top_performers(env: Env, limit: u32) -> Vec<TopPerformer> {
         let performers: Vec<TopPerformer> = env
             .storage()
@@ -477,10 +726,10 @@ impl AnalyticsContract {
         result
     }
 
-    pub fn update_aggregates(env: Env, admin: Address) {
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert!(admin == stored_admin, "Only admin can update aggregates");
+    /// Cross-contract entry point: invoked by an authorised contract (e.g. the
+    /// course registry) to refresh aggregate analytics.
+    pub fn update_aggregates(env: Env, caller: Address) {
+        Self::require_whitelisted_caller(&env, &caller);
 
         // Update completion stats
         let mut stats = CompletionStats {
@@ -505,6 +754,13 @@ impl AnalyticsContract {
     // -------------------------------------------------------------------------
 
     /// Get completed courses for a student (filtered by completion status).
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student whose completed courses are returned.
+    ///
+    /// # Returns
+    /// A vector of `ProgressRecord`s where `completed` is `true`.
     pub fn get_completed_courses(env: Env, student: Address) -> Vec<ProgressRecord> {
         let all_progress = Self::get_all_progress(env, student);
         let mut completed = vec![&env];
@@ -518,6 +774,13 @@ impl AnalyticsContract {
     }
 
     /// Get in-progress courses for a student (filtered by completion status).
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student whose in-progress courses are returned.
+    ///
+    /// # Returns
+    /// A vector of `ProgressRecord`s where `completed` is `false`.
     pub fn get_in_progress_courses(env: Env, student: Address) -> Vec<ProgressRecord> {
         let all_progress = Self::get_all_progress(env, student);
         let mut in_progress = vec![&env];
@@ -531,7 +794,15 @@ impl AnalyticsContract {
     }
 
     /// Get paginated progress records for a student.
-    /// offset: starting index, limit: max records to return
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student whose progress records are returned.
+    /// - `offset`: The starting index into the student's progress records.
+    /// - `limit`: The maximum number of records to return.
+    ///
+    /// # Returns
+    /// A vector of at most `limit` `ProgressRecord`s starting at `offset`.
     pub fn get_progress_paginated(
         env: Env,
         student: Address,
@@ -553,6 +824,17 @@ impl AnalyticsContract {
     }
 
     /// Get progress records for a student filtered by minimum progress percentage.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student whose progress records are filtered.
+    /// - `min_progress_pct`: The minimum progress percentage (0-100) to include.
+    ///
+    /// # Returns
+    /// A vector of `ProgressRecord`s with `progress_pct >= min_progress_pct`.
+    ///
+    /// # Panics
+    /// Panics if `min_progress_pct` is greater than 100.
     pub fn get_progress_above_threshold(
         env: Env,
         student: Address,
@@ -571,12 +853,26 @@ impl AnalyticsContract {
     }
 
     /// Count total completed courses for a student.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student whose completed courses are counted.
+    ///
+    /// # Returns
+    /// The number of completed courses for the student.
     pub fn count_completed_courses(env: Env, student: Address) -> u32 {
         let completed = Self::get_completed_courses(env, student);
         completed.len() as u32
     }
 
     /// Get average progress across all courses for a student.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `student`: The student whose average progress is computed.
+    ///
+    /// # Returns
+    /// The average progress percentage, or `0` if the student has no records.
     pub fn get_average_progress(env: Env, student: Address) -> u32 {
         let all_progress = Self::get_all_progress(env, student);
         if all_progress.len() == 0 {
@@ -1191,5 +1487,75 @@ mod tests {
         let rec = client.get_progress(&student, &course).unwrap();
         assert_eq!(rec.progress_pct, 100);
         assert!(rec.completed);
+    }
+
+    // ============================================================================
+    // Cross-contract Caller Whitelist Tests
+    // ============================================================================
+
+    #[test]
+    fn test_whitelist_empty_after_initialize() {
+        let (_, client, _, _) = setup();
+        assert_eq!(client.get_caller_whitelist().len(), 0);
+    }
+
+    #[test]
+    fn test_whitelisted_caller_can_update_aggregates() {
+        let (env, client, admin, _) = setup();
+        let caller = Address::generate(&env);
+        let mut callers = vec![&env];
+        callers.push_back(caller.clone());
+        client.propose_caller_whitelist(&admin, &callers);
+        client.apply_caller_whitelist(&admin);
+        assert_eq!(client.get_caller_whitelist().len(), 1);
+        client.update_aggregates(&caller);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_unauthorized_caller_rejected_on_update_aggregates() {
+        let (env, client, _, _) = setup();
+        let attacker = Address::generate(&env);
+        client.update_aggregates(&attacker);
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_non_whitelisted_caller_rejected_after_whitelist_set() {
+        let (env, client, admin, _) = setup();
+        let allowed = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let mut callers = vec![&env];
+        callers.push_back(allowed);
+        client.propose_caller_whitelist(&admin, &callers);
+        client.apply_caller_whitelist(&admin);
+        client.update_aggregates(&attacker);
+    }
+
+    #[test]
+    #[should_panic(expected = "Whitelist update requires governance")]
+    fn test_whitelist_update_requires_governance() {
+        let (env, client, admin, _) = setup();
+        let attacker = Address::generate(&env);
+        let mut callers = vec![&env];
+        callers.push_back(attacker.clone());
+        client.propose_caller_whitelist(&admin, &callers);
+        client.apply_caller_whitelist(&attacker);
+    }
+
+    #[test]
+    #[should_panic(expected = "No pending whitelist proposal")]
+    fn test_apply_whitelist_without_proposal_panics() {
+        let (_, client, admin, _) = setup();
+        client.apply_caller_whitelist(&admin);
+    }
+
+    #[test]
+    #[should_panic(expected = "Only admin can propose whitelist")]
+    fn test_non_admin_cannot_propose_whitelist() {
+        let (env, client, _, _) = setup();
+        let rando = Address::generate(&env);
+        let callers = vec![&env];
+        client.propose_caller_whitelist(&rando, &callers);
     }
 }

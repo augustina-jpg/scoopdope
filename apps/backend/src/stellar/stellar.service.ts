@@ -16,13 +16,16 @@ import {
   Keypair,
   Networks,
   TransactionBuilder,
+  Transaction,
   BASE_FEE,
   Operation,
   SorobanRpc,
   nativeToScVal,
   Address,
+  xdr,
 } from '@stellar/stellar-sdk';
 import { redactErrorMessage } from '../common/utils/log-redactor';
+import { courseIdToSymbol } from './course-symbol.util';
 import { MetricsService } from '../metrics/metrics.service';
 
 const MAX_RETRIES = 3;
@@ -108,7 +111,7 @@ export class StellarService implements OnApplicationShutdown {
       throw new Error('ENROLLMENT_CONTRACT_ID is not configured');
     }
 
-    return this.trackTransaction(() =>
+    return this.trackTransaction('record_enrollment', () =>
       pRetry(
         () =>
           this.invokeContract(this.enrollmentContractId, 'record_enrollment', [
@@ -234,7 +237,7 @@ export class StellarService implements OnApplicationShutdown {
       throw new Error('CERTIFICATE_CONTRACT_ID is not configured');
     }
 
-    return this.trackTransaction(() =>
+    return this.trackTransaction('mint_certificate', () =>
       pRetry(() =>
         this.invokeContract(this.certificateContractId, 'mint_certificate', [
           new Address(recipientPublicKey).toScVal(),
@@ -291,7 +294,7 @@ export class StellarService implements OnApplicationShutdown {
       return cachedTx;
     }
 
-    return this.trackTransaction(async () => {
+    return this.trackTransaction('issue_credential', async () => {
       try {
         await pRetry(() => this.recordProgressOnChain(recipientPublicKey, courseId), RETRY_OPTIONS);
         this.logger.log(`Progress recorded on Soroban for ${courseId}`);
@@ -356,14 +359,14 @@ export class StellarService implements OnApplicationShutdown {
     _progressPct: number
   ): Promise<string> {
     this.ensureSecretKeyConfigured();
-    return this.trackTransaction(() =>
+    return this.trackTransaction('record_progress', () =>
       pRetry(
         () =>
-          this.invokeContract(this.analyticsContractId ?? this.contractId, 'record_progress', [
-            new Address(studentPublicKey).toScVal(),
-            nativeToScVal(courseId, { type: 'symbol' }),
-            nativeToScVal(_progressPct, { type: 'i32' }),
-          ]),
+          this.invokeContract(
+            this.analyticsContractId ?? this.contractId,
+            'record_progress',
+            this.recordProgressArgs(studentPublicKey, courseId, _progressPct)
+          ),
         RETRY_OPTIONS
       )
     );
@@ -430,7 +433,7 @@ export class StellarService implements OnApplicationShutdown {
     if (!this.tokenContractId) {
       throw new Error('TOKEN_CONTRACT_ID not configured');
     }
-    return this.trackTransaction(() =>
+    return this.trackTransaction('mint_reward', () =>
       pRetry(
         () =>
           this.invokeContract(this.tokenContractId, 'mint_reward', [
@@ -440,6 +443,102 @@ export class StellarService implements OnApplicationShutdown {
         RETRY_OPTIONS
       )
     );
+  }
+
+  /**
+   * Extends the TTL of a contract's instance storage entry (#1630).
+   *
+   * Invokes the contract's `extend_ttl(threshold, extend_to)` maintenance
+   * function. Used by the monthly TTL cron job and the TTL monitoring check.
+   */
+  async invokeExtendTtl(contractId: string, threshold: number, extendTo: number): Promise<string> {
+    this.ensureSecretKeyConfigured();
+    if (!contractId) {
+      throw new Error('Contract ID is required to extend TTL');
+    }
+    return this.trackTransaction('extend_ttl', () =>
+      pRetry(
+        () =>
+          this.invokeContract(contractId, 'extend_ttl', [
+            nativeToScVal(threshold, { type: 'u32' }),
+            nativeToScVal(extendTo, { type: 'u32' }),
+          ]),
+        RETRY_OPTIONS
+      )
+    );
+  }
+
+  /**
+   * Reads the current instance TTL (remaining ledgers) for a contract (#1630).
+   *
+   * Uses `getLedgerEntries` on the Soroban RPC server to fetch the contract's
+   * instance storage entry and returns its `liveUntilLedgerSeq` minus the
+   * latest ledger sequence. Returns `null` if the entry cannot be found.
+   */
+  async getContractTtl(contractId: string): Promise<number | null> {
+    if (!contractId) {
+      return null;
+    }
+    const contractKey = xdr.LedgerKey.contractData(
+      new xdr.LedgerKeyContractData({
+        contract: new Address(contractId).toScAddress(),
+        key: xdr.ScVal.scvLedgerKeyContractInstance(),
+        durability: xdr.ContractDataDurability.persistent(),
+      })
+    );
+
+    const response = await this.sorobanServer.getLedgerEntries(contractKey);
+    const entry = response?.entries?.[0];
+    if (!entry) {
+      return null;
+    }
+    const liveUntil = entry.liveUntilLedgerSeq;
+    const latestLedger = response.latestLedger;
+    if (liveUntil === undefined || latestLedger === undefined) {
+      return null;
+    }
+    return Math.max(0, liveUntil - latestLedger);
+  }
+
+  /**
+   * Simulates a transaction envelope without submitting it (#1633).
+   *
+   * Decodes the base64 XDR envelope, runs `simulateTransaction`, and returns
+   * the simulation result. Intended for admin debugging only.
+   */
+  async simulateTransaction(envelopeXdr: string): Promise<{
+    success: boolean;
+    error?: string;
+    latestLedger?: number;
+    minResourceFee?: string;
+    result?: unknown;
+  }> {
+    let tx: Transaction;
+    try {
+      tx = new Transaction(envelopeXdr, this.networkPassphrase);
+    } catch (err: any) {
+      throw new BadRequestException({
+        code: 'STELLAR_INVALID_ENVELOPE',
+        detail: err?.message ?? 'Unable to decode transaction envelope',
+      });
+    }
+
+    const simulation = await this.sorobanServer.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(simulation)) {
+      return {
+        success: false,
+        error: simulation.error,
+        latestLedger: simulation.latestLedger,
+      };
+    }
+
+    const success = simulation as SorobanRpc.Api.SimulateTransactionSuccessResponse;
+    return {
+      success: true,
+      latestLedger: success.latestLedger,
+      minResourceFee: success.minResourceFee,
+      result: success.result,
+    };
   }
 
   // ── Private helpers ───────────────────────────────────────────────────────
@@ -489,11 +588,18 @@ export class StellarService implements OnApplicationShutdown {
     }
   }
 
-  private async trackTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  /**
+   * Runs a Stellar transaction attempt and records its outcome for the
+   * `stellar_transactions_total` / `stellar_transactions_failed_total`
+   * counters backing the StellarTransactionFailureRate alert (#1542).
+   */
+  private async trackTransaction<T>(operation: string, fn: () => Promise<T>): Promise<T> {
     this.incrementPendingTransactions();
+    this.metricsService.incrementStellarTransaction(operation);
     try {
       return await fn();
     } catch (err: any) {
+      this.metricsService.incrementStellarTransactionFailure(operation);
       if (err instanceof Error) {
         err.message = sanitizeWalletString(err.message);
         if (err.stack) {
@@ -507,11 +613,21 @@ export class StellarService implements OnApplicationShutdown {
   }
 
   private async recordProgressOnChain(studentPublicKey: string, courseId: string): Promise<void> {
-    await this.invokeContract(this.analyticsContractId ?? this.contractId, 'record_progress', [
+    await this.invokeContract(
+      this.analyticsContractId ?? this.contractId,
+      'record_progress',
+      this.recordProgressArgs(studentPublicKey, courseId, 100)
+    );
+  }
+
+  /** Arguments for `record_progress(caller, student, course_id, progress_pct)`. */
+  private recordProgressArgs(studentPublicKey: string, courseId: string, progressPct: number) {
+    return [
+      new Address(Keypair.fromSecret(this.secretKey).publicKey()).toScVal(),
       new Address(studentPublicKey).toScVal(),
-      nativeToScVal(courseId, { type: 'symbol' }),
-      nativeToScVal(100, { type: 'i32' }),
-    ]);
+      nativeToScVal(courseIdToSymbol(courseId), { type: 'symbol' }),
+      nativeToScVal(progressPct, { type: 'u32' }),
+    ];
   }
 
   private async issueCredentialFallback(
@@ -586,9 +702,22 @@ export class StellarService implements OnApplicationShutdown {
         .setTimeout(30)
         .build();
 
-      const prepared = await this.sorobanServer.prepareTransaction(tx);
-      (prepared as any).sign(issuerKeypair);
-      const result = await this.sorobanServer.sendTransaction(prepared as any);
+      // #1633 — validate the simulation result before submitting anything.
+      // A failed simulation must never reach sendTransaction (it would burn a
+      // base fee and pollute transaction history with a guaranteed failure).
+      const simulation = await this.sorobanServer.simulateTransaction(tx);
+      if (SorobanRpc.Api.isSimulationError(simulation)) {
+        status = 'simulation_failed';
+        throw new BadRequestException({
+          code: 'STELLAR_SIMULATION_FAILED',
+          detail: simulation.error,
+          ledger: simulation.latestLedger,
+        });
+      }
+
+      const assembled = SorobanRpc.assembleTransaction(tx, simulation).build();
+      assembled.sign(issuerKeypair);
+      const result = await this.sorobanServer.sendTransaction(assembled);
       this.logger.log(`Contract ${method} tx: ${result.hash}`);
       return result.hash;
     } catch (err: any) {
@@ -635,7 +764,7 @@ export class StellarService implements OnApplicationShutdown {
     }
 
     try {
-      const balanceStr = await this.getBstBalance(fromPublicKey);
+      const balanceStr = await this.getTokenBalance(fromPublicKey);
       const balance = BigInt(balanceStr);
       if (balance < BigInt(amount)) {
         throw new BadRequestException(
@@ -647,7 +776,7 @@ export class StellarService implements OnApplicationShutdown {
     }
 
     try {
-      return await this.trackTransaction(() =>
+      return await this.trackTransaction('transfer', () =>
         pRetry(
           () =>
             this.invokeContract(this.tokenContractId, 'transfer', [

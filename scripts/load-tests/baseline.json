@@ -9,6 +9,11 @@
       "unit": "ms",
       "description": "Authentication login flow"
     },
+    "course-completion": {
+      "p95": 1800,
+      "unit": "ms",
+      "description": "Concurrent course completions triggering Stellar certificate issuance and reward minting"
+    },
     "courses": {
       "p95": 600,
       "unit": "ms",

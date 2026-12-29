@@ -43,6 +43,7 @@ pub enum DataKey {
     CrossContractCall(u64),              // id → CrossContractCallRecord
     NextCallId,                          // u64 counter
     AuthorizedCallers(Address),          // contract → Vec<Address> (authorized callers)
+    CallerWhitelist(Address),            // target contract → Vec<Address> (whitelisted callers)
     WasmHistory,                         // Vec<BytesN<32>>
     CurrentVersion,                      // u32
     MigratedVersion,                     // u32
@@ -212,6 +213,19 @@ impl SharedContract {
     // Cross-Contract Communication
     // -------------------------------------------------------------------------
 
+    /// Authorize `caller` to invoke `target_contract` on behalf of this contract.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `admin`: The admin address; must authorize the call.
+    /// - `target_contract`: The contract the caller is being authorized for.
+    /// - `caller`: The address being granted authorization.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin.
+    ///
+    /// # Events
+    /// Emits `("shared", "auth_call")` with `(target_contract, caller)`.
     pub fn authorize_caller(
         env: Env,
         admin: Address,
@@ -240,6 +254,16 @@ impl SharedContract {
         );
     }
 
+    /// Check whether `caller` is authorized to call `target_contract`.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `target_contract`: The contract to check authorization for.
+    /// - `caller`: The address to check.
+    ///
+    /// # Returns
+    /// `true` if `caller` is in the authorized caller list for `target_contract`,
+    /// otherwise `false`.
     pub fn is_caller_authorized(
         env: Env,
         target_contract: Address,
@@ -253,6 +277,112 @@ impl SharedContract {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Caller Whitelist (cross-invocation security)
+    // -------------------------------------------------------------------------
+
+    /// Initialize the caller whitelist for a target contract (admin only).
+    pub fn init_caller_whitelist(
+        env: Env,
+        admin: Address,
+        target_contract: Address,
+        callers: Vec<Address>,
+    ) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can initialize whitelist");
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist(target_contract.clone()), &callers);
+
+        env.events().publish(
+            (symbol_short!("shared"), symbol_short!("wl_init")),
+            target_contract,
+        );
+    }
+
+    /// Update the caller whitelist for a target contract. Governance only.
+    pub fn update_caller_whitelist(
+        env: Env,
+        governance: Address,
+        target_contract: Address,
+        callers: Vec<Address>,
+    ) {
+        governance.require_auth();
+        let stored_governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not set");
+        assert!(governance == stored_governance, "Only governance can update whitelist");
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist(target_contract.clone()), &callers);
+
+        env.events().publish(
+            (symbol_short!("shared"), symbol_short!("wl_upd")),
+            target_contract,
+        );
+    }
+
+    /// Get the caller whitelist for a target contract.
+    pub fn get_caller_whitelist(env: Env, target_contract: Address) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist(target_contract))
+            .unwrap_or_default()
+    }
+
+    /// Returns true if `caller` is on the whitelist for `target_contract`.
+    pub fn is_caller_whitelisted(
+        env: Env,
+        target_contract: Address,
+        caller: Address,
+    ) -> bool {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist(target_contract))
+            .unwrap_or_default();
+        allowed_callers.contains(&caller)
+    }
+
+    /// Panics with "Caller not authorised" unless `caller` is whitelisted for
+    /// `target_contract`.
+    pub fn require_whitelisted_caller(
+        env: Env,
+        target_contract: Address,
+        caller: Address,
+    ) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist(target_contract))
+            .unwrap_or_default();
+        assert!(
+            allowed_callers.contains(&caller),
+            "Caller not authorised"
+        );
+    }
+
+    /// Record an outgoing cross-contract call and emit an initiation event.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `caller`: The authorized caller; must authorize the call.
+    /// - `target_contract`: The contract being called.
+    /// - `method`: The symbol identifying the method to invoke.
+    ///
+    /// # Returns
+    /// The unique call id assigned to the new `CrossContractCallRecord`.
+    ///
+    /// # Panics
+    /// Panics if `caller` is not authorized for `target_contract`.
+    ///
+    /// # Events
+    /// Emits `("shared", "call_init")` with `(id, target_contract, method)`.
     pub fn call_contract(
         env: Env,
         caller: Address,
@@ -261,10 +391,11 @@ impl SharedContract {
     ) -> u64 {
         caller.require_auth();
 
-        // Check authorization
-        assert!(
-            Self::is_caller_authorized(env.clone(), target_contract.clone(), caller.clone()),
-            "Caller not authorized"
+        // Check authorization against the governance-managed whitelist
+        Self::require_whitelisted_caller(
+            env.clone(),
+            target_contract.clone(),
+            caller.clone(),
         );
 
         let id: u64 = env
@@ -298,12 +429,33 @@ impl SharedContract {
         id
     }
 
+    /// Fetch the stored record for a previously initiated cross-contract call.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `call_id`: The id returned by [`SharedContract::call_contract`].
+    ///
+    /// # Returns
+    /// `Some(CrossContractCallRecord)` if the call id exists, otherwise `None`.
     pub fn get_call_record(env: Env, call_id: u64) -> Option<CrossContractCallRecord> {
         env.storage()
             .instance()
             .get(&DataKey::CrossContractCall(call_id))
     }
 
+    /// Relay an event topic from `source_contract` into this contract's event stream.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `caller`: The authorized caller; must authorize the call.
+    /// - `source_contract`: The contract the event originates from.
+    /// - `event_topic`: The symbol identifying the event topic to relay.
+    ///
+    /// # Panics
+    /// Panics if `caller` is not authorized for `source_contract`.
+    ///
+    /// # Events
+    /// Emits `("shared", "relay")` with `(source_contract, event_topic)`.
     pub fn relay_event(
         env: Env,
         caller: Address,
@@ -312,10 +464,11 @@ impl SharedContract {
     ) {
         caller.require_auth();
 
-        // Check authorization
-        assert!(
-            Self::is_caller_authorized(env.clone(), source_contract.clone(), caller.clone()),
-            "Caller not authorized"
+        // Check authorization against the governance-managed whitelist
+        Self::require_whitelisted_caller(
+            env.clone(),
+            source_contract.clone(),
+            caller.clone(),
         );
 
         env.events().publish(
@@ -328,6 +481,16 @@ impl SharedContract {
     // Emergency Pause
     // -------------------------------------------------------------------------
 
+    /// Pause the contract, optionally auto-unpausing after a number of ledgers.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `admin`: The admin address; must authorize the call.
+    /// - `auto_unpause_ledgers`: Number of ledgers after which the pause expires
+    ///   automatically (0 disables auto-unpause).
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin.
     pub fn pause_contract(env: Env, admin: Address, auto_unpause_ledgers: u32) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -335,6 +498,14 @@ impl SharedContract {
         pausable::pause(&env, &admin, auto_unpause_ledgers);
     }
 
+    /// Unpause the contract.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    /// - `admin`: The admin address; must authorize the call.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin.
     pub fn unpause_contract(env: Env, admin: Address) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -342,12 +513,64 @@ impl SharedContract {
         pausable::unpause(&env, &admin);
     }
 
+    /// Check whether the contract is currently paused.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    ///
+    /// # Returns
+    /// `true` if the contract is paused, otherwise `false`.
     pub fn is_contract_paused(env: Env) -> bool {
         pausable::is_paused(&env)
     }
 
+    /// Get the full pause state of the contract.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban execution environment.
+    ///
+    /// # Returns
+    /// The current [`pausable::PauseState`], including pause status and any
+    /// auto-unpause ledger.
     pub fn get_pause_state(env: Env) -> pausable::PauseState {
         pausable::get_pause_state(&env)
+    }
+
+    // -------------------------------------------------------------------------
+    // Storage TTL Management
+    // -------------------------------------------------------------------------
+
+    /// Extend the TTL of the instance storage and all critical persistent entries.
+    /// Callable by the admin on a scheduled basis to prevent storage expiry.
+    pub fn extend_ttl(env: Env, threshold: u32, extend_to: u32) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        env.storage().instance().extend_ttl(threshold, extend_to);
+
+        // Extend persistent entries that hold critical state.
+        let persistent = env.storage().persistent();
+        if persistent.has(&DataKey::WasmHistory) {
+            persistent.extend_ttl(&DataKey::WasmHistory, threshold, extend_to);
+        }
+        if persistent.has(&DataKey::Version) {
+            persistent.extend_ttl(&DataKey::Version, threshold, extend_to);
+        }
+
+        // Extend cross-contract call records currently tracked.
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextCallId)
+            .unwrap_or(1);
+        let mut id: u64 = 1;
+        while id < next_id {
+            let key = DataKey::CrossContractCall(id);
+            if persistent.has(&key) {
+                persistent.extend_ttl(&key, threshold, extend_to);
+            }
+            id += 1;
+        }
     }
 }
 

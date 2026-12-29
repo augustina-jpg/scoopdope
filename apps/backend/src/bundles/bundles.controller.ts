@@ -46,6 +46,41 @@ export class BundlesController {
     return this.bundlesService.findOne(id);
   }
 
+  @Post()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('instructor')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Create a new bundle (instructor)' })
+  @ApiResponse({ status: 400, description: 'Bad request' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Not found' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
+  @ApiResponse({ status: 500, description: 'Internal server error' })
+  create(
+    @Body() dto: CreateBundleDto,
+    @Request() req: { user: { id: string } },
+  ) {
+    return this.bundlesService.create({ ...dto, instructorId: req.user.id });
+  }
+
+  @Post(':id/payment-intent')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Create a Stripe PaymentIntent for a bundle' })
+  @ApiResponse({ status: 400, description: 'Bad request' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden' })
+  @ApiResponse({ status: 404, description: 'Not found' })
+  @ApiResponse({ status: 429, description: 'Too many requests' })
+  @ApiResponse({ status: 500, description: 'Internal server error' })
+  createPaymentIntent(
+    @Param('id') id: string,
+    @Request() req: { user: { id: string } },
+  ) {
+    return this.bundlesService.createBundlePaymentIntent(req.user.id, id);
+  }
+
   @Post(':id/purchase')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()

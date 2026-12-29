@@ -18,6 +18,7 @@ import {
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
+import { OwnInstructorScopeGuard } from './own-instructor-scope.guard';
 import {
   InstructorAnalyticsService,
   DateRangeFilter,
@@ -25,7 +26,7 @@ import {
 
 @ApiTags('instructor-analytics')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, OwnInstructorScopeGuard)
 @Controller('v1')
 export class InstructorAnalyticsController {
   constructor(
@@ -73,6 +74,24 @@ export class InstructorAnalyticsController {
   getSummary(@Request() req: any) {
     const instructorId = req.user.id ?? req.user.sub;
     return this.instructorAnalyticsService.getSummary(instructorId);
+  }
+
+  /**
+   * Get live analytics metrics for the authenticated instructor in a single
+   * response: enrollments today, revenue by day for the current month,
+   * completion rates per course, and active study sessions right now.
+   * GET /v1/instructor-analytics/live
+   */
+  @Get('instructor-analytics/live')
+  @UseGuards(RolesGuard)
+  @Roles('instructor', 'admin')
+  @ApiOperation({ summary: 'Get live analytics metrics for instructor' })
+  @ApiResponse({ status: 200, description: 'Live analytics metrics returned' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Forbidden — instructor or admin only' })
+  getLiveMetrics(@Request() req: any) {
+    const instructorId = req.user.id ?? req.user.sub;
+    return this.instructorAnalyticsService.getLiveMetrics(instructorId);
   }
 
   /**

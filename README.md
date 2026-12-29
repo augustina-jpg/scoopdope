@@ -78,6 +78,7 @@ scoopdope/
 ├── scripts/               # Build and deploy scripts
 ├── docs/                  # Extended documentation
 │   ├── production-deployment-guide.md # Production deployment & mainnet guide
+│   ├── api-integration-guide.md # Third-party API integration guide
 │   ├── api-error-codes.md # API numeric error codes reference
 │   ├── api-versioning.md
 │   ├── api-rate-limiting.md
@@ -145,6 +146,12 @@ scoopdope/
 - RESTful endpoints for auth, courses, users, and Stellar interactions
 - Interactive Swagger docs at `/api/docs`
 - JWT-secured routes with role guards
+- Third-party integration guide: [`docs/api-integration-guide.md`](./docs/api-integration-guide.md) — authentication flows, error handling, webhooks, Stellar wallet integration, rate limiting, versioning, and quickstart examples
+
+### Documentation
+- **API docs (Swagger/OpenAPI)** — published to GitHub Pages after every push to `main` (see `.github/workflows/deploy-api-docs.yml`)
+- **Contract docs (Rust `cargo doc`)** — auto-generated from the `///` doc comments on the Soroban contracts and published to GitHub Pages under [`/contracts/`](https://your-org.github.io/scoopdope/contracts/) after every push to `main`
+- **Local contract docs** — run `cargo doc --no-deps --workspace --open` to generate and browse the same docs locally
 
 ---
 
@@ -306,3 +313,6 @@ docker compose down       # stop containers
 
 <!-- handsoff-issue-1313 -->
 - #1313: Implement Assignment Submission and Grading
+
+<!-- handsoff-issue-1530 -->
+- #1530: Add Storybook stories for all design system primitives — Button, Input, Select, Modal are missing visual states

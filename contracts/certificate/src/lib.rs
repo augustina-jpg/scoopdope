@@ -1,41 +1,62 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol,
+    contract, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol, Vec,
 };
 
 // =============================================================================
 // Storage keys
 // =============================================================================
 
+/// Storage keys used by the certificate contract.
 #[contracttype]
 pub enum DataKey {
+    /// Address of the contract administrator.
     Admin,
+    /// Certificate record keyed by certificate id.
     Certificate(u64),                    // id → CertificateRecord
+    /// List of certificate ids owned by an address.
     OwnerCertificates(Address),          // owner → Vec<u64>
+    /// Monotonically increasing counter for the next certificate id.
     NextId,                              // u64 counter
+    /// Revocation record keyed by certificate id.
     Revocation(u64),                     // id → RevocationRecord
+    /// Revocation flag keyed by certificate id.
     Revoked(u64),                        // id → bool revocation flag
+    /// Vector of addresses authorised to make cross-contract calls.
+    CallerWhitelist,                     // Vec<Address> of authorised cross-contract callers
+    /// Address of the governance contract.
+    Governance,                          // Address of the governance contract
 }
 
 // =============================================================================
 // Types
 // =============================================================================
 
+/// A certificate issued to a recipient.
 #[contracttype]
 #[derive(Clone)]
 pub struct CertificateRecord {
+    /// Unique certificate id.
     pub id: u64,
+    /// Address of the certificate owner.
     pub owner: Address,
+    /// Identifier of the course the certificate was issued for.
     pub course_id: Symbol,
+    /// URL pointing to the certificate metadata.
     pub metadata_url: String,
+    /// Ledger timestamp at which the certificate was issued.
     pub issued_at: u64,
 }
 
+/// Record describing why and when a certificate was revoked.
 #[contracttype]
 #[derive(Clone)]
 pub struct RevocationRecord {
+    /// Id of the revoked certificate.
     pub certificate_id: u64,
+    /// Ledger timestamp at which the certificate was revoked.
     pub revoked_at: u64,
+    /// Human-readable reason for the revocation.
     pub reason: String,
 }
 
@@ -45,11 +66,16 @@ pub struct RevocationRecord {
 
 const MINT: Symbol = symbol_short!("mint");
 const REVOKE: Symbol = symbol_short!("revoke");
+const TTL_EXT: Symbol = symbol_short!("ttl_ext");
+
+/// Maximum number of certificates revocable in one `batch_revoke` call.
+const MAX_BATCH_REVOKE: u32 = 100;
 
 // =============================================================================
 // Contract
 // =============================================================================
 
+/// Soulbound certificate contract.
 #[contract]
 pub struct CertificateContract;
 
@@ -59,24 +85,161 @@ impl CertificateContract {
     // Admin
     // -------------------------------------------------------------------------
 
-    pub fn initialize(env: Env, admin: Address) {
+    /// Initializes the contract with the given administrator.
+    ///
+    /// # Parameters
+    /// - `admin`: Address that will be allowed to mint and revoke certificates.
+    /// - `governance`: Address of the governance contract.
+    /// - `allowed_callers`: Addresses authorised to make cross-contract calls.
+    ///
+    /// # Panics
+    /// Panics if the contract has already been initialized.
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        governance: Address,
+        allowed_callers: soroban_sdk::Vec<Address>,
+    ) {
         assert!(
             !env.storage().instance().has(&DataKey::Admin),
             "Already initialized"
         );
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::Governance, &governance);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed_callers);
         env.storage().instance().set(&DataKey::NextId, &1_u64);
     }
 
+    /// Returns the address of the contract administrator.
+    ///
+    /// # Returns
+    /// The administrator address stored during initialization.
     pub fn get_admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
+    }
+
+    /// Returns the current cross-contract caller whitelist.
+    pub fn get_caller_whitelist(env: Env) -> soroban_sdk::Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| soroban_sdk::vec![&env])
+    }
+
+    /// Update the cross-contract caller whitelist. Only the governance contract
+    /// may call this function.
+    pub fn set_caller_whitelist(
+        env: Env,
+        caller: Address,
+        allowed_callers: soroban_sdk::Vec<Address>,
+    ) {
+        caller.require_auth();
+        let governance: Address = env.storage().instance().get(&DataKey::Governance).unwrap();
+        assert!(caller == governance, "Only governance can update whitelist");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed_callers);
+    }
+
+    /// Cross-contract entry point used by the scholarship contract to verify
+    /// certificate eligibility. Only whitelisted callers are permitted.
+    pub fn verify_eligibility(env: Env, caller: Address, cert_id: u64) -> bool {
+        caller.require_auth();
+        let allowed_callers: soroban_sdk::Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| soroban_sdk::vec![&env]);
+        assert!(allowed_callers.contains(&caller), "Caller not authorised");
+        Self::is_valid(env, cert_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // TTL maintenance (admin only)
+    // -------------------------------------------------------------------------
+
+    /// Extends the TTL of the instance storage and of all enumerable persistent
+    /// entries so that critical certificate data is never evicted.
+    ///
+    /// Callable by the stored admin (backend maintenance account) on a
+    /// scheduled basis.
+    pub fn extend_ttl(env: Env, threshold: u32, extend_to: u32) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        env.storage().instance().extend_ttl(threshold, extend_to);
+
+        // Extend every certificate record and its owner index entry.
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextId)
+            .unwrap_or(1);
+        for id in 1..next_id {
+            let cert_key = DataKey::Certificate(id);
+            if env.storage().persistent().has(&cert_key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&cert_key, threshold, extend_to);
+            }
+
+            let rev_key = DataKey::Revocation(id);
+            if env.storage().persistent().has(&rev_key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&rev_key, threshold, extend_to);
+            }
+
+            let revoked_key = DataKey::Revoked(id);
+            if env.storage().persistent().has(&revoked_key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&revoked_key, threshold, extend_to);
+            }
+        }
+
+        // Extend the owner → certificates index for every known owner.
+        for id in 1..next_id {
+            if let Some(cert) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, CertificateRecord>(&DataKey::Certificate(id))
+            {
+                let owner_key = DataKey::OwnerCertificates(cert.owner);
+                if env.storage().persistent().has(&owner_key) {
+                    env.storage()
+                        .persistent()
+                        .extend_ttl(&owner_key, threshold, extend_to);
+                }
+            }
+        }
+
+        env.events()
+            .publish((TTL_EXT, symbol_short!("admin")), (threshold, extend_to));
     }
 
     // -------------------------------------------------------------------------
     // Minting (admin only)
     // -------------------------------------------------------------------------
 
+    /// Mints a new certificate for a recipient.
+    ///
+    /// # Parameters
+    /// - `admin`: Administrator address authorizing the mint.
+    /// - `recipient`: Address that will own the certificate.
+    /// - `course_id`: Identifier of the course the certificate is issued for.
+    /// - `metadata_url`: URL pointing to the certificate metadata.
+    ///
+    /// # Returns
+    /// The id of the newly minted certificate.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored administrator.
     pub fn mint_certificate(
         env: Env,
         admin: Address,
@@ -119,6 +282,9 @@ impl CertificateContract {
         env.events()
             .publish((MINT, symbol_short!("to"), recipient), (id, course_id));
 
+        #[cfg(test)]
+        Self::assert_invariants(&env);
+
         id
     }
 
@@ -126,12 +292,26 @@ impl CertificateContract {
     // Reading
     // -------------------------------------------------------------------------
 
+    /// Fetches a certificate by its id.
+    ///
+    /// # Parameters
+    /// - `id`: Id of the certificate to look up.
+    ///
+    /// # Returns
+    /// `Some(CertificateRecord)` if the certificate exists, otherwise `None`.
     pub fn get_certificate(env: Env, id: u64) -> Option<CertificateRecord> {
         env.storage()
             .persistent()
             .get(&DataKey::Certificate(id))
     }
 
+    /// Returns all certificates owned by an address.
+    ///
+    /// # Parameters
+    /// - `owner`: Address whose certificates should be returned.
+    ///
+    /// # Returns
+    /// A vector of `CertificateRecord` entries owned by `owner`; empty if none exist.
     pub fn get_certificates_by_owner(env: Env, owner: Address) -> soroban_sdk::Vec<CertificateRecord> {
         let owner_key = DataKey::OwnerCertificates(owner.clone());
         let ids: soroban_sdk::Vec<u64> = match env.storage().persistent().get(&owner_key) {
@@ -152,10 +332,58 @@ impl CertificateContract {
     // Revocation (admin only)
     // -------------------------------------------------------------------------
 
+    /// Revokes an existing certificate.
+    ///
+    /// # Parameters
+    /// - `admin`: Administrator address authorizing the revocation.
+    /// - `cert_id`: Id of the certificate to revoke.
+    /// - `reason`: Human-readable reason for the revocation.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored administrator, if the certificate does not
+    /// exist, or if it has already been revoked.
     pub fn revoke_certificate(env: Env, admin: Address, cert_id: u64, reason: String) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         assert!(admin == stored_admin, "Only admin can revoke");
+        Self::revoke_one(&env, cert_id, reason);
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
+    }
+
+    /// Revokes up to [`MAX_BATCH_REVOKE`] certificates in a single transaction.
+    ///
+    /// The batch is atomic: if any id cannot be revoked, none are.
+    ///
+    /// # Parameters
+    /// - `admin`: Administrator address authorizing the revocation.
+    /// - `ids`: Ids of the certificates to revoke.
+    /// - `reason`: Human-readable reason recorded for every certificate.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored administrator, if more than
+    /// [`MAX_BATCH_REVOKE`] ids are given, or if any certificate does not exist, has
+    /// already been revoked, or is listed twice.
+    pub fn batch_revoke(env: Env, admin: Address, ids: Vec<u64>, reason: String) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can revoke");
+        assert!(
+            ids.len() <= MAX_BATCH_REVOKE,
+            "Batch size exceeds maximum of 100"
+        );
+
+        for id in ids.iter() {
+            Self::revoke_one(&env, id, reason.clone());
+        }
+
+        #[cfg(test)]
+        Self::assert_invariants(&env);
+    }
+
+    /// Writes the revocation of one certificate. Callers must authorize the admin first.
+    fn revoke_one(env: &Env, cert_id: u64, reason: String) {
         assert!(
             env.storage()
                 .persistent()
@@ -186,6 +414,13 @@ impl CertificateContract {
             .publish((REVOKE, symbol_short!("cert_id")), (cert_id, reason));
     }
 
+    /// Checks whether a certificate has been revoked.
+    ///
+    /// # Parameters
+    /// - `cert_id`: Id of the certificate to check.
+    ///
+    /// # Returns
+    /// `true` if the certificate is revoked, otherwise `false`.
     pub fn is_revoked(env: Env, cert_id: u64) -> bool {
         env.storage()
             .persistent()
@@ -193,6 +428,13 @@ impl CertificateContract {
             .unwrap_or(false)
     }
 
+    /// Checks whether a certificate exists and has not been revoked.
+    ///
+    /// # Parameters
+    /// - `cert_id`: Id of the certificate to check.
+    ///
+    /// # Returns
+    /// `true` if the certificate exists and is not revoked, otherwise `false`.
     pub fn is_valid(env: Env, cert_id: u64) -> bool {
         if !env
             .storage()
@@ -207,6 +449,13 @@ impl CertificateContract {
             .unwrap_or(false)
     }
 
+    /// Fetches the revocation record for a certificate.
+    ///
+    /// # Parameters
+    /// - `cert_id`: Id of the certificate to look up.
+    ///
+    /// # Returns
+    /// `Some(RevocationRecord)` if the certificate has been revoked, otherwise `None`.
     pub fn get_revocation(env: Env, cert_id: u64) -> Option<RevocationRecord> {
         env.storage()
             .persistent()
@@ -217,8 +466,48 @@ impl CertificateContract {
     // Transfer (soulbound — panics)
     // -------------------------------------------------------------------------
 
+    /// Transfers a certificate to another address.
+    ///
+    /// Certificates are soulbound and cannot be transferred.
+    ///
+    /// # Parameters
+    /// - `_from`: Current owner address.
+    /// - `_to`: Intended recipient address.
+    /// - `_id`: Id of the certificate to transfer.
+    ///
+    /// # Panics
+    /// Always panics with `"soulbound"`.
     pub fn transfer(_env: Env, _from: Address, _to: Address, _id: u64) {
         panic!("soulbound");
+    }
+
+    // -------------------------------------------------------------------------
+    // Invariants (test-only)
+    // -------------------------------------------------------------------------
+
+    #[cfg(test)]
+    fn assert_invariants(env: &Env) {
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextId)
+            .unwrap_or(1);
+
+        let mut seen_ids = soroban_sdk::vec![env];
+        for id in 1..next_id {
+            if let Some(cert) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, CertificateRecord>(&DataKey::Certificate(id))
+            {
+                assert_eq!(cert.id, id, "Certificate id does not match storage key");
+                assert!(
+                    !seen_ids.contains(cert.id),
+                    "Duplicate certificate id detected"
+                );
+                seen_ids.push_back(cert.id);
+            }
+        }
     }
 }
 
@@ -229,8 +518,8 @@ impl CertificateContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
-    use soroban_sdk::{symbol_short, Env};
+    use soroban_sdk::testutils::{Address as _, Events as _};
+    use soroban_sdk::{symbol_short, Env, IntoVal};
 
     fn setup() -> (Env, CertificateContractClient<'static>, Address) {
         let env = Env::default();
@@ -238,7 +527,9 @@ mod tests {
         let id = env.register_contract(None, CertificateContract);
         let client = CertificateContractClient::new(&env, &id);
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let governance = Address::generate(&env);
+        let allowed_callers = soroban_sdk::vec![&env, governance.clone()];
+        client.initialize(&admin, &governance, &allowed_callers);
         (env, client, admin)
     }
 
@@ -251,8 +542,58 @@ mod tests {
     #[test]
     #[should_panic(expected = "Already initialized")]
     fn test_double_initialize_panics() {
-        let (_, client, admin) = setup();
-        client.initialize(&admin);
+        let (env, client, admin) = setup();
+        let governance = Address::generate(&env);
+        let allowed_callers = soroban_sdk::vec![&env];
+        client.initialize(&admin, &governance, &allowed_callers);
+    }
+
+    #[test]
+    fn test_verify_eligibility_allows_whitelisted_caller() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+
+        let governance = client.get_caller_whitelist().get(0).unwrap();
+        assert!(client.verify_eligibility(&governance, &id));
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn test_verify_eligibility_rejects_unauthorized_caller() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+
+        let attacker = Address::generate(&env);
+        client.verify_eligibility(&attacker, &id);
+    }
+
+    #[test]
+    fn test_set_caller_whitelist_by_governance() {
+        let (env, client, _) = setup();
+        let governance = client.get_caller_whitelist().get(0).unwrap();
+        let new_caller = Address::generate(&env);
+        let updated = soroban_sdk::vec![&env, governance.clone(), new_caller.clone()];
+
+        client.set_caller_whitelist(&governance, &updated);
+        let stored = client.get_caller_whitelist();
+        assert_eq!(stored.len(), 2);
+        assert!(stored.contains(&new_caller));
+    }
+
+    #[test]
+    #[should_panic(expected = "Only governance can update whitelist")]
+    fn test_set_caller_whitelist_requires_governance() {
+        let (env, client, admin) = setup();
+        let attacker = Address::generate(&env);
+        let updated = soroban_sdk::vec![&env, attacker.clone()];
+
+        client.set_caller_whitelist(&admin, &updated);
     }
 
     #[test]
@@ -405,5 +746,147 @@ mod tests {
         let id = client.mint_certificate(&admin, &owner, &course, &url);
         client.revoke_certificate(&admin, &id, &reason);
         client.revoke_certificate(&admin, &id, &reason);
+    }
+
+    #[test]
+    fn test_batch_revoke() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+        let reason = String::from_str(&env, "Course delisted");
+
+        let mut ids = Vec::new(&env);
+        for _ in 0..3 {
+            ids.push_back(client.mint_certificate(&admin, &owner, &course, &url));
+        }
+        let untouched = client.mint_certificate(&admin, &owner, &course, &url);
+
+        client.batch_revoke(&admin, &ids, &reason);
+
+        let mut expected = Vec::new(&env);
+        for id in ids.iter() {
+            expected.push_back((
+                client.address.clone(),
+                (REVOKE, symbol_short!("cert_id")).into_val(&env),
+                (id, reason.clone()).into_val(&env),
+            ));
+        }
+        let events = env.events().all();
+        assert_eq!(events.slice(events.len() - 3..), expected);
+
+        for id in ids.iter() {
+            assert!(client.is_revoked(&id));
+            assert_eq!(client.get_revocation(&id).unwrap().reason, reason);
+        }
+        assert!(client.is_valid(&untouched));
+    }
+
+    #[test]
+    #[should_panic(expected = "Only admin can revoke")]
+    fn test_batch_revoke_non_admin_panics() {
+        let (env, client, _) = setup();
+        let rando = Address::generate(&env);
+        let reason = String::from_str(&env, "Test");
+        client.batch_revoke(&rando, &Vec::new(&env), &reason);
+    }
+
+    #[test]
+    #[should_panic(expected = "Batch size exceeds maximum of 100")]
+    fn test_batch_revoke_over_limit_panics() {
+        let (env, client, admin) = setup();
+        let reason = String::from_str(&env, "Test");
+        let mut ids = Vec::new(&env);
+        for id in 1..=101_u64 {
+            ids.push_back(id);
+        }
+        client.batch_revoke(&admin, &ids, &reason);
+    }
+
+    #[test]
+    fn test_extend_ttl_extends_instance_and_persistent() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+        client.extend_ttl(&100_000, &500_000);
+
+        env.as_contract(&client.address, || {
+            let instance_ttl = env.storage().instance().get_ttl();
+            assert!(instance_ttl >= 500_000, "instance TTL not extended");
+
+            let cert_ttl = env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Certificate(id));
+            assert!(cert_ttl >= 500_000, "certificate TTL not extended");
+
+            let owner_ttl = env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::OwnerCertificates(owner.clone()));
+            assert!(owner_ttl >= 500_000, "owner index TTL not extended");
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_extend_ttl_requires_admin_auth() {
+        let env = Env::default();
+        let id = env.register_contract(None, CertificateContract);
+        let client = CertificateContractClient::new(&env, &id);
+        let admin = Address::generate(&env);
+        let governance = Address::generate(&env);
+        let allowed_callers = soroban_sdk::vec![&env, governance.clone()];
+        env.mock_all_auths();
+        client.initialize(&admin, &governance, &allowed_callers);
+
+        // No auth mocked: the admin's require_auth must fail.
+        env.set_auths(&[]);
+        client.extend_ttl(&100_000, &500_000);
+    }
+
+    #[test]
+    #[should_panic(expected = "Certificate id does not match storage key")]
+    fn test_assert_invariants_detects_duplicate_id() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+
+        // Inject a record whose id duplicates the existing certificate id.
+        let duplicate = CertificateRecord {
+            id,
+            owner: owner.clone(),
+            course_id: course.clone(),
+            metadata_url: url.clone(),
+            issued_at: env.ledger().timestamp(),
+        };
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .set(&DataKey::Certificate(id + 1), &duplicate);
+            CertificateContract::assert_invariants(&env);
+        });
+    }
+
+    #[test]
+    fn test_verify_eligibility_snapshot_revoked_certificate() {
+        let (env, client, admin) = setup();
+        let owner = Address::generate(&env);
+        let course = symbol_short!("RUST101");
+        let url = String::from_str(&env, "https://example.com/cert");
+        let reason = String::from_str(&env, "Revoked");
+
+        let id = client.mint_certificate(&admin, &owner, &course, &url);
+        let governance = client.get_caller_whitelist().get(0).unwrap();
+        assert!(client.verify_eligibility(&governance, &id));
+
+        client.revoke_certificate(&admin, &id, &reason);
+        assert!(!client.verify_eligibility(&governance, &id));
     }
 }

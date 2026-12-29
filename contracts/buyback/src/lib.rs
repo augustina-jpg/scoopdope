@@ -1,6 +1,7 @@
 #![no_std]
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol, Vec, BytesN,
+    IntoVal,
 };
 
 // =============================================================================
@@ -19,6 +20,8 @@ pub enum DataKey {
     LastBuybackLedger,                  // u32
     TotalBuybackAmount,                 // i128
     BuybackReserve,                     // i128
+    BurnRateBps,                        // u32 (basis points, 10000 = 100%)
+    TotalBurned,                        // i128
 }
 
 // =============================================================================
@@ -66,6 +69,9 @@ const BUYBACK_TRIGGERED: Symbol = symbol_short!("trigger");
 const CONFIG_UPDATED: Symbol = symbol_short!("config_up");
 const BUYBACK_SCHEDULED: Symbol = symbol_short!("bb_sched");
 const BUYBACK_CANCELLED: Symbol = symbol_short!("bb_cncl");
+const TOKENS_BURNED: Symbol = symbol_short!("tokens_burned");
+const BURN_RATE_UPDATED: Symbol = symbol_short!("burn_rate");
+const BPS_DENOMINATOR: i128 = 10_000;
 
 // =============================================================================
 // Contract
@@ -80,6 +86,18 @@ impl BuybackContract {
     // Initialization
     // -------------------------------------------------------------------------
 
+    /// Initializes the buyback contract.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: Address of the contract administrator (must authorize this call).
+    /// - `token_contract`: Address of the BST token contract.
+    /// - `oracle_contract`: Address of the price oracle contract.
+    /// - `dex_contract`: Address of the DEX contract used for buybacks.
+    /// - `dex_pool_id`: Identifier of the BST/XLM DEX pool.
+    ///
+    /// # Returns
+    /// Nothing. Panics if the contract has already been initialized.
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -114,12 +132,27 @@ impl BuybackContract {
         env.storage().instance().set(&DataKey::TotalBuybackAmount, &0_i128);
         env.storage().instance().set(&DataKey::BuybackReserve, &0_i128);
         env.storage().instance().set(&DataKey::LastBuybackLedger, &0_u32);
+        env.storage().instance().set(&DataKey::BurnRateBps, &1000_u32); // 10% default
+        env.storage().instance().set(&DataKey::TotalBurned, &0_i128);
     }
 
     // -------------------------------------------------------------------------
     // Configuration
     // -------------------------------------------------------------------------
 
+    /// Updates one or more fields of the buyback configuration.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: Address of the administrator (must authorize this call).
+    /// - `enabled`: Optional new value for whether buybacks are enabled.
+    /// - `price_threshold`: Optional new BST price threshold (in stroops).
+    /// - `max_buyback_amount`: Optional new maximum BST amount per buyback.
+    /// - `min_reserve_balance`: Optional new minimum reserve balance to maintain.
+    /// - `buyback_interval`: Optional new minimum number of ledgers between buybacks.
+    ///
+    /// # Returns
+    /// Nothing. Panics if `admin` is not the stored administrator.
     pub fn update_config(
         env: Env,
         admin: Address,
@@ -157,14 +190,83 @@ impl BuybackContract {
             .publish((CONFIG_UPDATED, symbol_short!("admin")), admin);
     }
 
+    /// Returns the current buyback configuration.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    ///
+    /// # Returns
+    /// The stored [`BuybackConfig`].
     pub fn get_config(env: Env) -> BuybackConfig {
         env.storage().instance().get(&DataKey::BuybackConfig).unwrap()
+    }
+
+    // -------------------------------------------------------------------------
+    // Burn rate governance
+    // -------------------------------------------------------------------------
+
+    /// Governance-only setter for the burn rate (basis points, 0..=10000).
+    pub fn set_burn_rate_bps(env: Env, governance: Address, burn_rate_bps: u32) {
+        governance.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(governance == stored_admin, "Only governance can set burn rate");
+        assert!(burn_rate_bps <= BPS_DENOMINATOR as u32, "Burn rate exceeds 10000 bps");
+
+        env.storage().instance().set(&DataKey::BurnRateBps, &burn_rate_bps);
+
+        env.events().publish(
+            (BURN_RATE_UPDATED, symbol_short!("governance")),
+            (burn_rate_bps, governance),
+        );
+    }
+
+    pub fn get_burn_rate_bps(env: Env) -> u32 {
+        env.storage().instance().get(&DataKey::BurnRateBps).unwrap_or(0)
+    }
+
+    pub fn get_total_burned(env: Env) -> i128 {
+        env.storage().instance().get(&DataKey::TotalBurned).unwrap_or(0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Burn on buyback
+    // -------------------------------------------------------------------------
+
+    /// Burns `amount` of purchased BST tokens instead of redistributing them.
+    /// Invokes the token contract's `burn` entry point and emits a
+    /// `tokens_burned` event with the amount and reason `buyback`.
+    pub fn burn_on_buyback(env: Env, amount: i128) -> i128 {
+        assert!(amount > 0, "Burn amount must be positive");
+        Self::burn_tokens(&env, amount, symbol_short!("buyback"))
+    }
+
+    /// Applies the configured burn rate to course-payment revenue expressed in
+    /// BST-equivalent units and burns that portion.
+    pub fn burn_from_course_payment(env: Env, revenue_bst_equivalent: i128) -> i128 {
+        assert!(revenue_bst_equivalent > 0, "Revenue must be positive");
+        let burn_rate_bps = Self::get_burn_rate_bps(env.clone());
+        if burn_rate_bps == 0 {
+            return 0;
+        }
+        let burn_amount = (revenue_bst_equivalent * burn_rate_bps as i128) / BPS_DENOMINATOR;
+        if burn_amount <= 0 {
+            return 0;
+        }
+        Self::burn_tokens(&env, burn_amount, symbol_short!("buyback"))
     }
 
     // -------------------------------------------------------------------------
     // Buyback Logic
     // -------------------------------------------------------------------------
 
+    /// Checks whether a buyback should occur and executes it if all conditions
+    /// are met (enabled, interval elapsed, price above threshold, sufficient reserve).
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    ///
+    /// # Returns
+    /// Nothing. Performs a buyback via the DEX when conditions are satisfied.
     pub fn check_and_execute_buyback(env: Env) {
         let config: BuybackConfig = Self::get_config(env.clone());
         if !config.enabled {
@@ -203,6 +305,16 @@ impl BuybackContract {
         Self::execute_buyback_via_dex(env, max_buyback_xlm, bst_price, symbol_short!("threshold"));
     }
 
+    /// Executes a manual buyback of BST using XLM from the reserve.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: Address of the administrator (must authorize this call).
+    /// - `max_xlm_amount`: Maximum amount of XLM to spend on the buyback.
+    ///
+    /// # Returns
+    /// Nothing. Panics if the caller is not the admin, buybacks are disabled,
+    /// or the reserve is insufficient.
     pub fn manual_buyback(
         env: Env,
         admin: Address,
@@ -227,6 +339,15 @@ impl BuybackContract {
     // Reserve Management
     // -------------------------------------------------------------------------
 
+    /// Adds XLM to the buyback reserve.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `from`: Address supplying the funds (must authorize this call).
+    /// - `amount`: Amount of XLM to add; must be positive.
+    ///
+    /// # Returns
+    /// Nothing. Panics if `amount` is not positive or on arithmetic overflow.
     pub fn add_to_reserve(env: Env, from: Address, amount: i128) {
         from.require_auth();
         assert!(amount > 0, "Amount must be positive");
@@ -235,10 +356,39 @@ impl BuybackContract {
         reserve_balance = reserve_balance.checked_add(amount).expect("arithmetic overflow");
         env.storage().instance().set(&DataKey::BuybackReserve, &reserve_balance);
 
+        // Notify the token contract that these tokens are now locked in the
+        // buyback reserve so they are excluded from circulating supply.
+        Self::notify_token_lock(&env, amount);
+
         // Transfer XLM to contract (assuming XLM is the native asset)
         // In Soroban, this would require implementing the transfer logic
     }
 
+    /// Release tokens from the buyback reserve back into circulation.
+    /// Only the admin may release reserve tokens.
+    pub fn release_from_reserve(env: Env, admin: Address, amount: i128) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can release reserve tokens");
+        assert!(amount > 0, "Amount must be positive");
+
+        let mut reserve_balance: i128 = env.storage().instance().get(&DataKey::BuybackReserve).unwrap_or(0);
+        assert!(reserve_balance >= amount, "Insufficient reserve balance");
+        reserve_balance = reserve_balance.checked_sub(amount).expect("arithmetic overflow");
+        env.storage().instance().set(&DataKey::BuybackReserve, &reserve_balance);
+
+        // Notify the token contract that these tokens are unlocked and count
+        // toward circulating supply again.
+        Self::notify_token_unlock(&env, amount);
+    }
+
+    /// Returns the current buyback reserve balance.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    ///
+    /// # Returns
+    /// The reserve balance in XLM stroops (0 if unset).
     pub fn get_reserve_balance(env: Env) -> i128 {
         env.storage().instance().get(&DataKey::BuybackReserve).unwrap_or(0)
     }
@@ -247,6 +397,14 @@ impl BuybackContract {
     // Analytics
     // -------------------------------------------------------------------------
 
+    /// Computes aggregate analytics across all recorded buybacks.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    ///
+    /// # Returns
+    /// A [`BuybackAnalytics`] struct with totals, average price, and the
+    /// timestamp of the most recent buyback.
     pub fn get_buyback_analytics(env: Env) -> BuybackAnalytics {
         let history_count: u32 = env.storage().instance().get(&DataKey::BuybackHistoryCount).unwrap_or(0);
         let total_bst_bought: i128 = env.storage().instance().get(&DataKey::TotalBuybackAmount).unwrap_or(0);
@@ -287,6 +445,15 @@ impl BuybackContract {
         }
     }
 
+    /// Returns a paginated slice of the buyback history.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `start_index`: Index of the first record to return.
+    /// - `limit`: Maximum number of records to return.
+    ///
+    /// # Returns
+    /// A vector of [`BuybackRecord`] entries in the requested range.
     pub fn get_buyback_history(env: Env, start_index: u32, limit: u32) -> Vec<BuybackRecord> {
         let history_count: u32 = env.storage().instance().get(&DataKey::BuybackHistoryCount).unwrap_or(0);
         let mut history = Vec::new(&env);
@@ -302,14 +469,85 @@ impl BuybackContract {
     }
 
     // -------------------------------------------------------------------------
+    // TTL management
+    // -------------------------------------------------------------------------
+
+    /// Extends the TTL of the instance storage and all persistent buyback
+    /// history entries so that critical state is never archived.
+    ///
+    /// Callable by the admin on a scheduled basis (e.g. monthly).
+    pub fn extend_ttl(env: Env, threshold: u32, extend_to: u32) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        env.storage().instance().extend_ttl(threshold, extend_to);
+
+        let history_count: u32 = env.storage().instance().get(&DataKey::BuybackHistoryCount).unwrap_or(0);
+        for i in 0..history_count {
+            let key = DataKey::BuybackHistory(i);
+            if env.storage().persistent().has(&key) {
+                env.storage().persistent().extend_ttl(&key, threshold, extend_to);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Internal helpers
     // -------------------------------------------------------------------------
+
+    fn burn_tokens(env: &Env, amount: i128, reason: Symbol) -> i128 {
+        let token_contract: Address = env.storage().instance().get(&DataKey::TokenContract).unwrap();
+
+        // Invoke the token contract's burn(amount) entry point.
+        env.invoke_contract::<()>(
+            &token_contract,
+            &Symbol::new(env, "burn"),
+            soroban_sdk::vec![env, amount.into_val(env)],
+        );
+
+        let mut total_burned: i128 = env.storage().instance().get(&DataKey::TotalBurned).unwrap_or(0);
+        total_burned = total_burned.checked_add(amount).expect("arithmetic overflow");
+        env.storage().instance().set(&DataKey::TotalBurned, &total_burned);
+
+        env.events().publish(
+            (TOKENS_BURNED, symbol_short!("burned")),
+            (amount, reason),
+        );
+
+        amount
+    }
 
     fn get_bst_price(env: &Env) -> i128 {
         let oracle_contract: Address = env.storage().instance().get(&DataKey::OracleContract).unwrap();
         // This would call the oracle contract to get BST price
         // For now, return a mock price
         2000 // Mock price: 0.02 XLM per BST
+    }
+
+    /// Notify the token contract that `amount` tokens have been locked into the
+    /// buyback reserve, reducing circulating supply.
+    fn notify_token_lock(env: &Env, amount: i128) {
+        let token_contract: Address = env.storage().instance().get(&DataKey::TokenContract).unwrap();
+        let mut args = Vec::new(env);
+        args.push_back(amount.into_val(env));
+        env.invoke_contract::<()>(
+            &token_contract,
+            &Symbol::new(env, "lock_buyback_tokens"),
+            args,
+        );
+    }
+
+    /// Notify the token contract that `amount` tokens have been released from
+    /// the buyback reserve, increasing circulating supply.
+    fn notify_token_unlock(env: &Env, amount: i128) {
+        let token_contract: Address = env.storage().instance().get(&DataKey::TokenContract).unwrap();
+        let mut args = Vec::new(env);
+        args.push_back(amount.into_val(env));
+        env.invoke_contract::<()>(
+            &token_contract,
+            &Symbol::new(env, "unlock_buyback_tokens"),
+            args,
+        );
     }
 
     fn execute_buyback_via_dex(
@@ -334,6 +572,11 @@ impl BuybackContract {
         let mut reserve_balance: i128 = env.storage().instance().get(&DataKey::BuybackReserve).unwrap_or(0);
         reserve_balance = reserve_balance.checked_sub(xlm_amount).expect("arithmetic overflow");
         env.storage().instance().set(&DataKey::BuybackReserve, &reserve_balance);
+
+        // Tokens acquired via buyback are held by the buyback subsystem and
+        // cannot vote, so lock them in the token contract's circulating supply
+        // accounting.
+        Self::notify_token_lock(&env, bst_to_buy);
 
         // Update total buyback amount
         let mut total_bought: i128 = env.storage().instance().get(&DataKey::TotalBuybackAmount).unwrap_or(0);
@@ -370,6 +613,15 @@ impl BuybackContract {
                 record.timestamp,
             ),
         );
+
+        // Apply the governance-configured burn rate to the purchased tokens.
+        let burn_rate_bps = Self::get_burn_rate_bps(env.clone());
+        if burn_rate_bps > 0 {
+            let burn_amount = (bst_to_buy * burn_rate_bps as i128) / BPS_DENOMINATOR;
+            if burn_amount > 0 {
+                Self::burn_tokens(&env, burn_amount, symbol_short!("buyback"));
+            }
+        }
     }
 
     fn emit_buyback_scheduled(

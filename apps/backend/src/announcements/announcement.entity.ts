@@ -44,6 +44,11 @@ export class Announcement {
   @Column({ type: 'varchar', default: 'course' })
   scope: AnnouncementScope;
 
+  // Why: required announcements must be acknowledged by each recipient; clients
+  // render a persistent banner until the user marks the announcement as read.
+  @Column({ type: 'boolean', default: false })
+  requiredRead: boolean;
+
   @CreateDateColumn()
   createdAt: Date;
 }

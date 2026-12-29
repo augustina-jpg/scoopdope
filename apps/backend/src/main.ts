@@ -177,6 +177,14 @@ async function bootstrap() {
   // #1026: Handle SIGTERM/SIGINT for graceful shutdown.
   registerGracefulShutdown(app, logger);
 
+  // #1585: Stripe webhook signature verification requires the exact raw request
+  // body. Mount raw body parsing for the webhook route BEFORE the JSON parser
+  // so req.rawBody is populated with the unmodified payload.
+  app.use(
+    '/api/v1/payments/webhook',
+    express.raw({ type: 'application/json', limit: BODY_SIZE_LIMIT }),
+  );
+
   // #1008: Reject request bodies larger than the global limit with 413.
   app.use(express.json({ limit: BODY_SIZE_LIMIT }));
   app.use(express.urlencoded({ extended: true, limit: BODY_SIZE_LIMIT }));
@@ -239,6 +247,11 @@ async function bootstrap() {
   app.use((req, res, next) => requestValidation.use(req, res, next));
 
   app.setGlobalPrefix('v1', { exclude: ['health', 'health/live', 'health/ready', 'health/startup', 'health/environment', 'health/version', 'metrics'] });
+  // #1556: Enforce the documented OpenAPI contract at runtime. The global
+  // ValidationPipe strips undeclared properties (whitelist), rejects requests
+  // that contain them (forbidNonWhitelisted) and coerces query/path params to
+  // their declared DTO types (transform + enableImplicitConversion). Any
+  // violation is surfaced as a structured 400 by ValidationExceptionFilter.
   app.useGlobalPipes(
     new ValidationPipe({
       // Strip properties not declared in the DTO
@@ -251,6 +264,9 @@ async function bootstrap() {
       transformOptions: { enableImplicitConversion: true },
       // Return all constraint violations at once instead of stopping at first
       stopAtFirstError: false,
+      // #1556: Always return 400 for validation failures, including
+      // non-whitelisted properties in body, query and path params.
+      exceptionFactory: (errors) => new BadRequestException(errors),
     }),
     new SanitizationPipe(),
   );

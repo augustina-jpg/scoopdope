@@ -237,6 +237,43 @@ export class CredentialsService {
     return saved;
   }
 
+  /**
+   * Revoke every active credential belonging to a user.
+   *
+   * Used by the GDPR erasure flow (after the DB anonymisation transaction has
+   * committed) to withdraw the student's consent to hold on-chain credentials.
+   * Each revocation is attempted on-chain via StellarService; failures are
+   * non-fatal so the off-chain revocation record remains authoritative.
+   */
+  async revokeCredentialsForUser(
+    userId: string,
+    reason = 'GDPR erasure request'
+  ): Promise<Credential[]> {
+    const credentials = await this.repo.find({ where: { userId } });
+    const active = credentials.filter((c) => !c.revokedAt);
+    if (active.length === 0) return [];
+
+    const revoked: Credential[] = [];
+    for (const credential of active) {
+      try {
+        await this.stellarService.revokeCredential(
+          credential.stellarPublicKey,
+          credential.id,
+          reason
+        );
+      } catch {
+        // Non-fatal: the off-chain revocation record is still authoritative
+      }
+
+      credential.revokedAt = new Date();
+      credential.revocationReason = reason;
+      credential.revokedBy = null;
+      revoked.push(await this.repo.save(credential));
+    }
+
+    return revoked;
+  }
+
   async verify(txHash: string) {
     const credential = await this.repo.findOne({ where: { txHash } });
     if (!credential) {

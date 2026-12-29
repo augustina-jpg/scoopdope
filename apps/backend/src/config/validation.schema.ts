@@ -21,7 +21,21 @@ export const validationSchema = Joi.object({
   DB_POOL_CONNECTION_TIMEOUT_MS: Joi.number().integer().min(100).default(2000),
 
   // JWT
-  JWT_SECRET: Joi.string().min(32).required(),
+  JWT_SECRET: Joi.string()
+    .min(32)
+    .required()
+    .invalid('changeme')
+    .messages({
+      'any.required': 'JWT_SECRET is required. Run: openssl rand -hex 32',
+      'string.min': 'JWT_SECRET must be at least 32 characters. Run: openssl rand -hex 32',
+      'any.invalid': 'JWT_SECRET must not be a default value. Run: openssl rand -hex 32',
+    }),
+
+  // MFA — 32-byte AES-256 key, hex-encoded
+  MFA_ENCRYPTION_KEY: Joi.string()
+    .hex()
+    .length(64)
+    .when('NODE_ENV', { is: 'production', then: Joi.required(), otherwise: Joi.optional().allow('') }),
 
   // Redis
   REDIS_URL: Joi.string().uri().optional(),
@@ -58,6 +72,19 @@ export const validationSchema = Joi.object({
   BATCH_JOB_MAX_RETRIES: Joi.number().default(3),
   BATCH_ALERT_SLACK_WEBHOOK_URL: Joi.string().uri().allow('').default(''),
   BATCH_ALERT_PAGERDUTY_ROUTING_KEY: Joi.string().allow('').default(''),
+
+  // Async jobs queue (BullMQ)
+  JOBS_QUEUE_NAME: Joi.string().default('jobs'),
+  JOBS_QUEUE_CONCURRENCY: Joi.number().integer().min(1).default(5),
+  JOBS_QUEUE_MAX_ATTEMPTS: Joi.number().integer().min(1).default(3),
+  JOBS_QUEUE_BACKOFF_MS: Joi.number().integer().min(0).default(5000),
+  JOBS_QUEUE_REMOVE_ON_COMPLETE: Joi.number().integer().min(0).default(1000),
+  JOBS_QUEUE_REMOVE_ON_FAIL: Joi.number().integer().min(0).default(5000),
+
+  // CDN
+  CDN_PROVIDER: Joi.string().valid('cloudfront', 'cloudflare').optional(),
+  CDN_ZONE_ID: Joi.string().allow('').optional(),
+  CDN_DISTRIBUTION_ID: Joi.string().allow('').optional(),
 
   // Frontend
   FRONTEND_URL: Joi.string().uri().default('http://localhost:3001'),

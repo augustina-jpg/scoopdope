@@ -15,6 +15,7 @@ A comprehensive, step-by-step guide for deploying the scoopdope platform to a pr
 7. [Database Migrations & Initial Setup](#7-database-migrations--initial-setup)
 8. [Health Checks & Verification](#8-health-checks--verification)
 9. [Operations, Monitoring & Rollbacks](#9-operations-monitoring--rollbacks)
+10. [Contract Storage TTL Management](#10-contract-storage-ttl-management)
 
 ---
 
@@ -279,10 +280,78 @@ Public Global Stellar Network ; September 2015
    ```
 
 4. **Soroban State TTL (Rent) Management**:
-   Mainnet Soroban contracts require periodic rent renewal for instance and storage data. Use the maintenance script to extend TTL:
+   Mainnet Soroban contracts require periodic rent renewal for instance and storage data. TTL extension is automated by the backend (see [Section 10](#10-contract-storage-ttl-management)); for a one-off manual extension use:
    ```bash
    stellar contract extend --network mainnet --id $ANALYTICS_CONTRACT_ID --durability persistent --ledgers-to-extend 500000
    ```
+
+### 5.4 XLM Balance Monitoring & Top-Up Procedure
+
+Every Stellar transaction (certificate issuance, reward minting, contract calls) consumes XLM for fees. If the distribution account (`STELLAR_SECRET_KEY` / `STELLAR_PUBLIC_KEY`) runs out of XLM, all Stellar operations fail with `INSUFFICIENT_BALANCE`, blocking certificate issuance for every student.
+
+#### Thresholds
+
+| Level | Condition | Action |
+|-------|-----------|--------|
+| **WARNING** | Balance < **50 XLM** | Top up during the next business day; alert is sent to Slack. |
+| **CRITICAL** | Balance < **10 XLM** | Top up immediately; urgent PagerDuty/Slack alert fires. |
+
+A nightly GitHub Actions workflow runs `scripts/health-check.sh`, which checks the balance and fails the job when a threshold is breached. The backend also emits the Prometheus gauge `stellar_account_xlm_balance` (in XLM) so alerting rules can fire continuously.
+
+#### Checking the Balance Manually
+
+Via Horizon:
+
+```bash
+curl -sf "$STELLAR_HORIZON_URL/accounts/$STELLAR_PUBLIC_KEY" \
+  | jq -r '.balances[] | select(.asset_type == "native") | .balance'
+```
+
+Via Stellar CLI:
+
+```bash
+stellar account info --source "$STELLAR_PUBLIC_KEY" --network mainnet
+```
+
+Via the health-check script (uses the same thresholds as the nightly job):
+
+```bash
+STELLAR_HORIZON_URL=https://horizon.stellar.org \
+STELLAR_PUBLIC_KEY=GYOUR_PUBLIC_KEY \
+  ./scripts/health-check.sh
+```
+
+#### Top-Up Procedure
+
+1. **Confirm the current balance** using one of the commands above and note the shortfall against the 50 XLM warning threshold.
+2. **Send XLM from the funding source** (cold issuer account, exchange withdrawal, or treasury wallet) to the distribution account public key (`STELLAR_PUBLIC_KEY`). A top-up to ~100 XLM gives comfortable headroom for several weeks of fees.
+   - From another Stellar account you control:
+     ```bash
+     stellar tx new payment \
+       --source "$FUNDING_SECRET_KEY" \
+       --destination "$STELLAR_PUBLIC_KEY" \
+       --asset native \
+       --amount 100 \
+       --network mainnet
+     ```
+   - From an exchange: withdraw XLM to the `STELLAR_PUBLIC_KEY` address, including the memo if the exchange requires one.
+3. **Wait for ledger confirmation** (typically 5–10 seconds) and re-check the balance with the Horizon query above. The native balance should reflect the new amount.
+4. **Verify a transaction succeeds** by issuing a test certificate or calling the balance endpoint:
+   ```bash
+   curl -f https://api.yourdomain.com/api/v1/stellar/balance/$STELLAR_PUBLIC_KEY
+   ```
+5. **Record the top-up** in the operations log (date, amount, funding source, transaction hash) for audit purposes.
+
+#### Verifying the Prometheus Gauge & Alert Rule
+
+After topping up, confirm monitoring has picked up the new balance:
+
+```bash
+# Query the gauge from Prometheus
+curl -s "http://localhost:9090/api/v1/query?query=stellar_account_xlm_balance" | jq .
+```
+
+The returned value should match the Horizon balance. The alert rule (`StellarAccountXlmBalanceLow` / `StellarAccountXlmBalanceCritical`) evaluates this gauge; once the balance is above 50 XLM the alert should resolve automatically on the next scrape/evaluation interval. If the gauge is missing, check that the backend's `/metrics` endpoint is being scraped and that `STELLAR_PUBLIC_KEY` is set in the backend environment.
 
 ---
 
@@ -488,3 +557,83 @@ If a deployment fails:
    gunzip < /var/backups/scoopdope/db-YYYYMMDD-HHMMSS.sql.gz | \
      docker exec -i scoopdope-postgres-1 psql -U scoopdope -d scoopdope
    ```
+
+---
+
+## 10. Contract Storage TTL Management
+
+### 10.1 Why TTL Management Matters
+
+Soroban storage entries (`instance` and `persistent`) have a **Time To Live (TTL)** measured in ledgers. When an entry's TTL reaches zero, the entry is **permanently deleted** from the ledger and cannot be recovered. For scoopdope contracts this would mean irreversible loss of:
+
+- Certificate records
+- Reputation scores
+- Governance proposals and votes
+- Token balances and analytics state
+
+At ~5 seconds per ledger, 100,000 ledgers is roughly **6 months** of remaining lifetime. All contracts therefore expose a maintenance entrypoint and the backend renews TTLs automatically on a monthly schedule.
+
+### 10.2 The `extend_ttl` Contract Entrypoint
+
+Every scoopdope contract (analytics, token, certificate, governance) implements:
+
+```rust
+pub fn extend_ttl(env: Env, threshold: u32, extend_to: u32) {
+    env.storage().instance().extend_ttl(threshold, extend_to);
+}
+```
+
+- `threshold`: only extend if the current TTL is below this many ledgers.
+- `extend_to`: the new TTL (in ledgers) to set when the threshold is met.
+
+The backend calls this with a threshold of `100_000` and an extension target of `500_000` ledgers (~2.5 years), so entries are renewed well before they can expire.
+
+### 10.3 Automated Monthly Renewal (Backend Cron Job)
+
+The backend runs a scheduled job decorated with `@Cron('0 0 1 * *')` (00:00 on the first day of every month). It iterates over all configured contract IDs (`ANALYTICS_CONTRACT_ID`, `TOKEN_CONTRACT_ID`, `CERTIFICATE_CONTRACT_ID`, `GOVERNANCE_CONTRACT_ID`) and submits an `extend_ttl` invocation for each, signed by the distribution account.
+
+Requirements for the job to succeed:
+
+- `STELLAR_SECRET_KEY` must be funded with enough XLM to pay fees for the four invocations.
+- `SOROBAN_RPC_URL` must be reachable from the backend container.
+- The backend process must be running with the scheduler enabled (default in production).
+
+Job results are logged; check them with:
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.production logs backend | grep -i extend_ttl
+```
+
+### 10.4 Manual TTL Extension
+
+If the cron job was missed (e.g. backend downtime) or you want to renew immediately after a deployment, invoke the contract entrypoint directly:
+
+```bash
+# Extend the instance TTL of a single contract (threshold 100k, extend to 500k ledgers)
+stellar contract invoke \
+  --network mainnet \
+  --id $CERTIFICATE_CONTRACT_ID \
+  --source $STELLAR_SECRET_KEY \
+  -- extend_ttl --threshold 100000 --extend_to 500000
+```
+
+Repeat for each contract ID, or use the maintenance script:
+
+```bash
+./scripts/extend-ttl.sh mainnet
+```
+
+### 10.5 Monitoring & Alerting
+
+A monitoring check queries the remaining TTL of each contract's storage entries. An **alert is raised when the minimum remaining TTL drops below 100,000 ledgers (~6 months)**. The alert is surfaced through the backend monitoring/logging pipeline and should be routed to the on-call channel.
+
+### 10.6 Responding to a TTL Alert
+
+When a TTL alert fires:
+
+1. **Confirm the current TTL** for the affected contract (via the monitoring endpoint or `stellar contract invoke` read call).
+2. **Check the cron job logs** for failures (RPC errors, insufficient XLM balance, missing contract ID).
+3. **Run a manual extension immediately** using the command in [Section 10.4](#104-manual-ttl-extension).
+4. **Verify the new TTL** is above the 100,000-ledger threshold.
+5. **Fix the root cause** (top up the distribution account, correct `SOROBAN_RPC_URL`, restart the backend) so the next monthly run succeeds.
+6. **Record the incident** and, if the alert was caused by a missed schedule, confirm the next `@Cron('0 0 1 * *')` run completes successfully.

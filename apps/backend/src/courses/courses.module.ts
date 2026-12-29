@@ -23,6 +23,7 @@ import { CourseVersioningController } from './course-versioning.controller';
 import { CoursePrerequisite } from './course-prerequisite.entity';
 import { PrerequisitesService } from './prerequisites.service';
 import { PrerequisitesController } from './prerequisites.controller';
+import { AdminPrerequisitesController } from './admin-prerequisites.controller';
 import { CourseSchedulerService } from './course-scheduler.service';
 import { DripSchedulerService } from './drip-scheduler.service';
 import { TranscribeService } from './transcribe.service';
@@ -36,6 +37,9 @@ import { InstructorAssignmentController } from './instructor-assignment.controll
 import { CourseImportService } from './course-import.service';
 import { CourseImportController } from './course-import.controller';
 import { AuditModule } from '../audit/audit.module';
+import { Quiz } from '../quizzes/quiz.entity';
+import { QuizQuestion } from '../quizzes/quiz-question.entity';
+import { Attachment } from '../attachments/attachment.entity';
 import { AnnouncementsModule } from '../announcements/announcements.module';
 
 @Module({
@@ -52,6 +56,9 @@ import { AnnouncementsModule } from '../announcements/announcements.module';
       CoursePrerequisite,
       User,
       CourseInstructor,
+      Quiz,
+      QuizQuestion,
+      Attachment,
     ]),
     SearchModule,
     NotificationsModule,
@@ -81,9 +88,10 @@ import { AnnouncementsModule } from '../announcements/announcements.module';
     ReviewsController,
     CourseVersioningController,
     PrerequisitesController,
+    AdminPrerequisitesController,
     InstructorAssignmentController,
     CourseImportController,
   ],
-  exports: [CoursesService, PrerequisitesService],
+  exports: [CoursesService, PrerequisitesService, InstructorAssignmentService],
 })
 export class CoursesModule {}

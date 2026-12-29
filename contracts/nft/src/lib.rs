@@ -3,45 +3,80 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol, Vec,
 };
 
+/// Storage keys used by the NFT contract.
 #[contracttype]
 pub enum DataKey {
+    /// Address of the contract administrator.
     Admin,
+    /// Maps an NFT id to its current owner.
     NFTOwner(u32),                    // nft_id -> owner
+    /// Maps an NFT id to its metadata.
     NFTMetadata(u32),                 // nft_id -> metadata
+    /// Maps an owner address to the list of NFT ids they hold.
     CourseNFTs(Address),              // owner -> Vec<nft_id>
+    /// Counter holding the next NFT id to be minted.
     NextNFTId,
+    /// Maps an NFT id to its royalty basis points.
     RoyaltyBasis(u32),                // nft_id -> royalty basis points
+    /// Maps an NFT id to the royalty recipient (instructor) address.
     RoyaltyRecipient(u32),            // nft_id -> instructor address
+    /// Maps an (nft_id, holder) pair to whether the holder has access.
     AccessRights(u32, Address),       // (nft_id, holder) -> has_access
+    /// Maps an (owner, course_id) pair to the completion NFT id.
     CompletionNFT(Address, Symbol),   // (owner, course_id) -> nft_id
+    /// List of addresses authorised to make cross-contract calls.
+    CallerWhitelist,                  // Vec<Address> of authorised cross-contract callers
+    /// Address of the governance contract.
+    Governance,                       // Address of the governance contract
 }
 
+/// Metadata describing a minted course NFT.
 #[contracttype]
 #[derive(Clone)]
 pub struct NFTMetadata {
+    /// Unique identifier of the NFT.
     pub nft_id: u32,
+    /// Identifier of the course the NFT represents.
     pub course_id: Symbol,
+    /// Human-readable name of the course.
     pub course_name: String,
+    /// Current owner of the NFT.
     pub owner: Address,
+    /// Ledger timestamp at which the NFT was minted.
     pub purchase_date: u64,
+    /// Royalty basis points paid to the instructor on resale (max 10000).
     pub royalty_basis: u32,
 }
 
+/// Summary of a course NFT including its instructor and purchase price.
 #[contracttype]
 #[derive(Clone)]
 pub struct CourseNFT {
+    /// Unique identifier of the NFT.
     pub nft_id: u32,
+    /// Identifier of the course the NFT represents.
     pub course_id: Symbol,
+    /// Current owner of the NFT.
     pub owner: Address,
+    /// Instructor who receives royalties for the course.
     pub instructor: Address,
+    /// Price paid for the NFT when it was minted.
     pub purchase_price: i128,
 }
 
+/// Contract managing course NFTs, access rights and royalties.
 #[contract]
 pub struct NFTContract;
 
 #[contractimpl]
 impl NFTContract {
+    /// Initializes the contract with an administrator.
+    ///
+    /// # Parameters
+    /// - `admin`: Address that will be allowed to mint NFTs. Must authorize the call.
+    ///
+    /// # Returns
+    /// Nothing. Panics if the contract has already been initialized.
     pub fn initialize(env: Env, admin: Address) {
         assert!(
             !env.storage().instance().has(&DataKey::Admin),
@@ -50,15 +85,85 @@ impl NFTContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::NextNFTId, &0_u32);
+        let whitelist: Vec<Address> = Vec::new(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &whitelist);
     }
 
+    /// Returns the address of the contract administrator.
+    ///
+    /// # Parameters
+    /// - `env`: The contract environment.
+    ///
+    /// # Returns
+    /// The administrator address stored during initialization.
     pub fn get_admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
     }
 
+    /// Set the governance contract address. Only the admin may do this.
+    pub fn set_governance(env: Env, admin: Address, governance: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set governance");
+        env.storage().instance().set(&DataKey::Governance, &governance);
+    }
+
+    /// Returns the current cross-contract caller whitelist.
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Update the cross-contract caller whitelist. Must be invoked by the
+    /// governance contract (or the admin before governance is configured).
+    pub fn update_caller_whitelist(env: Env, caller: Address, whitelist: Vec<Address>) {
+        caller.require_auth();
+        let governance: Option<Address> = env.storage().instance().get(&DataKey::Governance);
+        match governance {
+            Some(gov) => assert!(caller == gov, "Only governance can update whitelist"),
+            None => {
+                let stored_admin: Address =
+                    env.storage().instance().get(&DataKey::Admin).unwrap();
+                assert!(caller == stored_admin, "Only governance can update whitelist");
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &whitelist);
+    }
+
+    fn require_whitelisted_caller(env: &Env, caller: &Address) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(
+            allowed_callers.contains(caller),
+            "Caller not authorised"
+        );
+    }
+
+    /// Mints a new course NFT for `owner`.
+    ///
+    /// # Parameters
+    /// - `caller`: Whitelisted caller address; must authorize the call.
+    /// - `owner`: Address that will own the newly minted NFT.
+    /// - `course_id`: Identifier of the course.
+    /// - `course_name`: Human-readable name of the course.
+    /// - `instructor`: Address that receives royalties for the NFT.
+    /// - `purchase_price`: Price paid for the NFT.
+    /// - `royalty_basis`: Royalty basis points, must be `<= 10000`.
+    ///
+    /// # Returns
+    /// The id of the newly minted NFT.
     pub fn mint_course_nft(
         env: Env,
-        admin: Address,
+        caller: Address,
         owner: Address,
         course_id: Symbol,
         course_name: String,
@@ -66,9 +171,8 @@ impl NFTContract {
         purchase_price: i128,
         royalty_basis: u32,
     ) -> u32 {
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert!(admin == stored_admin, "Only admin can mint");
+        caller.require_auth();
+        Self::require_whitelisted_caller(&env, &caller);
         assert!(royalty_basis <= 10000, "Royalty basis must be <= 10000");
 
         let nft_id_key = DataKey::NextNFTId;
@@ -124,18 +228,25 @@ impl NFTContract {
     }
 
     /// Mint a non-transferable completion badge NFT for a learner who finished a course.
-    /// Returns the newly minted NFT id. Reverts if the learner already holds a
+    ///
+    /// # Parameters
+    /// - `caller`: Whitelisted caller address; must authorize the call.
+    /// - `owner`: Learner address that will own the completion NFT.
+    /// - `course_id`: Identifier of the completed course.
+    /// - `course_name`: Human-readable name of the course.
+    ///
+    /// # Returns
+    /// The newly minted NFT id. Reverts if the learner already holds a
     /// completion NFT for the given course.
     pub fn mint_completion_nft(
         env: Env,
-        admin: Address,
+        caller: Address,
         owner: Address,
         course_id: Symbol,
         course_name: String,
     ) -> u32 {
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert!(admin == stored_admin, "Only admin can mint");
+        caller.require_auth();
+        Self::require_whitelisted_caller(&env, &caller);
 
         let completion_key = DataKey::CompletionNFT(owner.clone(), course_id.clone());
         assert!(
@@ -198,12 +309,39 @@ impl NFTContract {
         nft_id
     }
 
+    /// Returns the completion NFT id held by `owner` for `course_id`, if any.
+    ///
+    /// # Parameters
+    /// - `owner`: Learner address to look up.
+    /// - `course_id`: Identifier of the completed course.
+    ///
+    /// # Returns
+    /// `Some(nft_id)` if a completion NFT exists for the pair, otherwise `None`.
     pub fn get_completion_nft(env: Env, owner: Address, course_id: Symbol) -> Option<u32> {
         env.storage()
             .instance()
             .get(&DataKey::CompletionNFT(owner, course_id))
     }
 
+    /// Cross-contract eligibility check used by the scholarship contract.
+    /// Only whitelisted callers may query eligibility.
+    pub fn check_eligibility(env: Env, caller: Address, owner: Address, course_id: Symbol) -> bool {
+        caller.require_auth();
+        Self::require_whitelisted_caller(&env, &caller);
+        env.storage()
+            .instance()
+            .has(&DataKey::CompletionNFT(owner, course_id))
+    }
+
+    /// Transfers ownership of an NFT from `from` to `to`.
+    ///
+    /// # Parameters
+    /// - `from`: Current owner; must authorize the call.
+    /// - `to`: New owner of the NFT.
+    /// - `nft_id`: Identifier of the NFT to transfer.
+    ///
+    /// # Returns
+    /// Nothing. Panics if the NFT does not exist or `from` is not its owner.
     pub fn transfer_nft(env: Env, from: Address, to: Address, nft_id: u32) {
         from.require_auth();
 
@@ -257,6 +395,15 @@ impl NFTContract {
         );
     }
 
+    /// Grants `holder` access rights to the NFT `nft_id`.
+    ///
+    /// # Parameters
+    /// - `nft_owner`: Current owner of the NFT; must authorize the call.
+    /// - `nft_id`: Identifier of the NFT.
+    /// - `holder`: Address receiving access.
+    ///
+    /// # Returns
+    /// Nothing. Panics if the NFT does not exist or `nft_owner` is not its owner.
     pub fn grant_access(env: Env, nft_owner: Address, nft_id: u32, holder: Address) {
         nft_owner.require_auth();
 
@@ -278,6 +425,15 @@ impl NFTContract {
         );
     }
 
+    /// Revokes `holder`'s access rights to the NFT `nft_id`.
+    ///
+    /// # Parameters
+    /// - `nft_owner`: Current owner of the NFT; must authorize the call.
+    /// - `nft_id`: Identifier of the NFT.
+    /// - `holder`: Address whose access is removed.
+    ///
+    /// # Returns
+    /// Nothing. Panics if the NFT does not exist or `nft_owner` is not its owner.
     pub fn revoke_access(env: Env, nft_owner: Address, nft_id: u32, holder: Address) {
         nft_owner.require_auth();
 
@@ -299,6 +455,14 @@ impl NFTContract {
         );
     }
 
+    /// Checks whether `holder` has access rights to the NFT `nft_id`.
+    ///
+    /// # Parameters
+    /// - `nft_id`: Identifier of the NFT.
+    /// - `holder`: Address to check.
+    ///
+    /// # Returns
+    /// `true` if access has been granted, otherwise `false`.
     pub fn has_access(env: Env, nft_id: u32, holder: Address) -> bool {
         env.storage()
             .instance()
@@ -306,18 +470,49 @@ impl NFTContract {
             .unwrap_or(false)
     }
 
+    /// Cross-contract access check. Only whitelisted callers may query access.
+    pub fn check_access(env: Env, caller: Address, nft_id: u32, holder: Address) -> bool {
+        caller.require_auth();
+        Self::require_whitelisted_caller(&env, &caller);
+        env.storage()
+            .instance()
+            .get(&DataKey::AccessRights(nft_id, holder))
+            .unwrap_or(false)
+    }
+
+    /// Returns the metadata of the NFT `nft_id`.
+    ///
+    /// # Parameters
+    /// - `nft_id`: Identifier of the NFT.
+    ///
+    /// # Returns
+    /// `Some(NFTMetadata)` if the NFT exists, otherwise `None`.
     pub fn get_nft_metadata(env: Env, nft_id: u32) -> Option<NFTMetadata> {
         env.storage()
             .instance()
             .get(&DataKey::NFTMetadata(nft_id))
     }
 
+    /// Returns the current owner of the NFT `nft_id`.
+    ///
+    /// # Parameters
+    /// - `nft_id`: Identifier of the NFT.
+    ///
+    /// # Returns
+    /// `Some(owner)` if the NFT exists, otherwise `None`.
     pub fn get_nft_owner(env: Env, nft_id: u32) -> Option<Address> {
         env.storage()
             .instance()
             .get(&DataKey::NFTOwner(nft_id))
     }
 
+    /// Returns the list of NFT ids owned by `owner`.
+    ///
+    /// # Parameters
+    /// - `owner`: Address to query.
+    ///
+    /// # Returns
+    /// A vector of NFT ids; empty if the owner holds no NFTs.
     pub fn get_owner_nfts(env: Env, owner: Address) -> Vec<u32> {
         env.storage()
             .instance()
@@ -325,6 +520,13 @@ impl NFTContract {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
+    /// Returns the royalty recipient and basis points for the NFT `nft_id`.
+    ///
+    /// # Parameters
+    /// - `nft_id`: Identifier of the NFT.
+    ///
+    /// # Returns
+    /// `Some((recipient, basis_points))` if both are recorded, otherwise `None`.
     pub fn get_royalty_info(env: Env, nft_id: u32) -> Option<(Address, u32)> {
         let recipient: Option<Address> = env
             .storage()
@@ -340,7 +542,160 @@ impl NFTContract {
             _ => None,
         }
     }
+
+    /// Extend the TTL of the contract's critical storage entries.
+    ///
+    /// `threshold` is the remaining TTL (in ledgers) below which an entry is
+    /// extended, and `extend_to` is the new TTL (in ledgers) applied to it.
+    /// Only the admin may call this; it is intended to be invoked on a
+    /// schedule (e.g. monthly) by the backend to prevent storage expiry.
+    pub fn extend_ttl(env: Env, threshold: u32, extend_to: u32) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        // Extend the instance storage TTL (admin, next id, and any other
+        // instance-level entries).
+        env.storage().instance().extend_ttl(threshold, extend_to);
+
+        // Extend persistent entries for every minted NFT.
+        let next_id: u32 = env.storage().instance().get(&DataKey::NextNFTId).unwrap_or(0);
+        for nft_id in 0..next_id {
+            let owner_key = DataKey::NFTOwner(nft_id);
+            if env.storage().persistent().has(&owner_key) {
+                env.storage().persistent().extend_ttl(&owner_key, threshold, extend_to);
+            }
+
+            let metadata_key = DataKey::NFTMetadata(nft_id);
+            if env.storage().persistent().has(&metadata_key) {
+                env.storage().persistent().extend_ttl(&metadata_key, threshold, extend_to);
+            }
+
+            let royalty_basis_key = DataKey::RoyaltyBasis(nft_id);
+            if env.storage().persistent().has(&royalty_basis_key) {
+                env.storage().persistent().extend_ttl(&royalty_basis_key, threshold, extend_to);
+            }
+
+            let royalty_recipient_key = DataKey::RoyaltyRecipient(nft_id);
+            if env.storage().persistent().has(&royalty_recipient_key) {
+                env.storage().persistent().extend_ttl(&royalty_recipient_key, threshold, extend_to);
+            }
+
+            if let Some(owner) = env.storage().instance().get::<DataKey, Address>(&owner_key) {
+                let access_key = DataKey::AccessRights(nft_id, owner);
+                if env.storage().persistent().has(&access_key) {
+                    env.storage().persistent().extend_ttl(&access_key, threshold, extend_to);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod security_audit_test {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::Env;
+
+    fn setup(env: &Env) -> (Address, NFTContractClient<'_>) {
+        env.mock_all_auths();
+        let admin = Address::generate(env);
+        let contract_id = env.register_contract(None, NFTContract);
+        let client = NFTContractClient::new(env, &contract_id);
+        client.initialize(&admin);
+        (admin, client)
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn unauthorized_caller_rejected_on_mint_course_nft() {
+        let env = Env::default();
+        let (_admin, client) = setup(&env);
+        let attacker = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let instructor = Address::generate(&env);
+        client.mint_course_nft(
+            &attacker,
+            &owner,
+            &Symbol::new(&env, "course"),
+            &String::from_str(&env, "Course"),
+            &instructor,
+            &100_i128,
+            &500_u32,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn unauthorized_caller_rejected_on_mint_completion_nft() {
+        let env = Env::default();
+        let (_admin, client) = setup(&env);
+        let attacker = Address::generate(&env);
+        let owner = Address::generate(&env);
+        client.mint_completion_nft(
+            &attacker,
+            &owner,
+            &Symbol::new(&env, "course"),
+            &String::from_str(&env, "Course"),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn unauthorized_caller_rejected_on_check_eligibility() {
+        let env = Env::default();
+        let (_admin, client) = setup(&env);
+        let attacker = Address::generate(&env);
+        let owner = Address::generate(&env);
+        client.check_eligibility(&attacker, &owner, &Symbol::new(&env, "course"));
+    }
+
+    #[test]
+    #[should_panic(expected = "Caller not authorised")]
+    fn unauthorized_caller_rejected_on_check_access() {
+        let env = Env::default();
+        let (_admin, client) = setup(&env);
+        let attacker = Address::generate(&env);
+        let holder = Address::generate(&env);
+        client.check_access(&attacker, &1_u32, &holder);
+    }
+
+    #[test]
+    fn whitelisted_caller_is_accepted() {
+        let env = Env::default();
+        let (admin, client) = setup(&env);
+        let governance = Address::generate(&env);
+        client.set_governance(&admin, &governance);
+        let mut whitelist: Vec<Address> = Vec::new(&env);
+        whitelist.push_back(governance.clone());
+        client.update_caller_whitelist(&governance, &whitelist);
+
+        let owner = Address::generate(&env);
+        let instructor = Address::generate(&env);
+        let nft_id = client.mint_course_nft(
+            &governance,
+            &owner,
+            &Symbol::new(&env, "course"),
+            &String::from_str(&env, "Course"),
+            &instructor,
+            &100_i128,
+            &500_u32,
+        );
+        assert_eq!(nft_id, 0);
+        assert!(client.check_access(&governance, &nft_id, &owner));
+    }
+
+    #[test]
+    #[should_panic(expected = "Only governance can update whitelist")]
+    fn whitelist_update_requires_governance() {
+        let env = Env::default();
+        let (admin, client) = setup(&env);
+        let governance = Address::generate(&env);
+        client.set_governance(&admin, &governance);
+        let attacker = Address::generate(&env);
+        let whitelist: Vec<Address> = Vec::new(&env);
+        client.update_caller_whitelist(&attacker, &whitelist);
+    }
+}

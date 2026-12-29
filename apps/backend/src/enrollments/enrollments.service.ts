@@ -4,20 +4,23 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { Enrollment } from './entities/enrollment.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { CreateEnrollmentDto } from './dto/create-enrollment.dto';
-import { CourseStatus } from '../courses/entities/course.entity';
+import { Course, CourseStatus } from '../courses/entities/course.entity';
 import { CoursesService } from '../courses/courses.service';
 import { CourseVersioningService } from '../courses/course-versioning.service';
 import { PrerequisitesService } from '../courses/prerequisites.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { EnrollmentConfirmedEvent } from './events/enrollment-confirmed.event';
 import { ReferralsService } from '../referrals/referrals.service';
+import { LessonCompletion } from '../lesson-tracking/entities/lesson-completion.entity';
+import { Lesson } from '../lessons/entities/lesson.entity';
 
 /** TTL for cached enrollment counts, in milliseconds. */
 const ENROLLMENT_COUNT_TTL_MS = 60_000;
@@ -72,7 +75,117 @@ export class EnrollmentsService {
     private readonly eventEmitter: EventEmitter2,
     private readonly metrics: MetricsService,
     private readonly referralsService: ReferralsService,
+    private readonly dataSource: DataSource,
   ) {}
+
+  /**
+   * Recompute and persist `progress_pct` for an enrollment.
+   *
+   * Must be called inside the same transaction as the lesson completion change
+   * so the cached percentage never drifts from the completion rows.
+   */
+  async recomputeProgressPct(
+    enrollmentId: string,
+    manager?: EntityManager,
+  ): Promise<number> {
+    const runner = manager ?? this.dataSource.manager;
+
+    const enrollment = await runner.findOne(Enrollment, {
+      where: { id: enrollmentId },
+      select: ['id', 'courseId', 'userId'],
+    });
+    if (!enrollment) {
+      throw new NotFoundException(`Enrollment ${enrollmentId} not found`);
+    }
+
+    const totalLessons = await runner
+      .createQueryBuilder(Lesson, 'lesson')
+      .where('lesson.courseId = :courseId', { courseId: enrollment.courseId })
+      .getCount();
+
+    const completedLessons = await runner
+      .createQueryBuilder(LessonCompletion, 'completion')
+      .where('completion.enrollmentId = :enrollmentId', { enrollmentId })
+      .getCount();
+
+    const progressPct =
+      totalLessons > 0
+        ? Math.min(100, Math.round((completedLessons / totalLessons) * 100))
+        : 0;
+
+    await runner.update(Enrollment, { id: enrollmentId }, { progressPct });
+
+    return progressPct;
+  }
+
+  /**
+   * Mark a lesson complete for a learner and update the cached progress
+   * percentage in the same transaction.
+   */
+  async markLessonComplete(
+    userId: string,
+    courseId: string,
+    lessonId: string,
+  ): Promise<number> {
+    return this.dataSource.transaction(async (manager) => {
+      const enrollment = await manager.findOne(Enrollment, {
+        where: { userId, courseId },
+      });
+      if (!enrollment) throw new NotFoundException('Enrollment not found');
+
+      const existing = await manager.findOne(LessonCompletion, {
+        where: { enrollmentId: enrollment.id, lessonId },
+      });
+      if (!existing) {
+        await manager.save(
+          manager.create(LessonCompletion, {
+            enrollmentId: enrollment.id,
+            lessonId,
+          }),
+        );
+      }
+
+      return this.recomputeProgressPct(enrollment.id, manager);
+    });
+  }
+
+  /**
+   * Mark a lesson incomplete for a learner and update the cached progress
+   * percentage in the same transaction.
+   */
+  async markLessonIncomplete(
+    userId: string,
+    courseId: string,
+    lessonId: string,
+  ): Promise<number> {
+    return this.dataSource.transaction(async (manager) => {
+      const enrollment = await manager.findOne(Enrollment, {
+        where: { userId, courseId },
+      });
+      if (!enrollment) throw new NotFoundException('Enrollment not found');
+
+      await manager.delete(LessonCompletion, {
+        enrollmentId: enrollment.id,
+        lessonId,
+      });
+
+      return this.recomputeProgressPct(enrollment.id, manager);
+    });
+  }
+
+  /**
+   * Read the cached progress percentage for a learner's enrollment.
+   *
+   * Reads `enrollments.progress_pct` directly — no join or COUNT query.
+   */
+  async getProgress(userId: string, courseId: string): Promise<number> {
+    const enrollment = await this.enrollmentRepository.findOne({
+      where: { userId, courseId },
+      select: ['id', 'progressPct'],
+    });
+    if (!enrollment) throw new NotFoundException('Enrollment not found');
+    return enrollment.progressPct ?? 0;
+  }
 
   /**
    * Record a Stripe webhook event as processed.
@@ -142,22 +255,37 @@ export class EnrollmentsService {
       throw new ForbiddenException('Course is not open for enrollment');
     }
 
-    const existing = await this.repo.findOne({ where: { userId, courseId } });
+    const existing = await this.enrollmentRepository.findOne({ where: { userId, courseId } });
     if (existing) throw new ConflictException('Already enrolled in this course');
 
     // Enforce prerequisite courses before allowing enrollment. Instructors
     // configure prerequisites via the course prerequisites API; students must
     // have completed every prerequisite course first.
-    await this.prereqService.enforcePrerequisites(userId, courseId, adminOverride);
+    try {
+      await this.prereqService.enforcePrerequisites(userId, courseId, adminOverride);
+    } catch (err: unknown) {
+      if (err instanceof UnprocessableEntityException) {
+        const body = err.getResponse() as Record<string, unknown>;
+        const unmetCourses = (
+          (body.missingPrerequisites as Array<{ courseId: string; title: string | null }>) ?? []
+        ).map((p) => ({ id: p.courseId, title: p.title }));
+        throw new ForbiddenException({
+          message: 'Prerequisites not met',
+          unmetCourses,
+        });
+      }
+      throw err;
+    }
 
     // Freeze the course's current content version at enrollment time so the
     // learner stays on this version even if the instructor publishes a new one.
-    const enrollment = await this.repo.save(
-      this.repo.create({
+    const enrollment = await this.enrollmentRepository.save(
+      this.enrollmentRepository.create({
         userId,
         courseId,
         enrolledVersionNumber: course.version ?? null,
         transactionHash: null,
+        progressPct: 0,
       }),
     );
 
@@ -217,6 +345,114 @@ export class EnrollmentsService {
         }`,
       );
     }
+  }
+
+  /**
+   * Enroll a learner in several courses as a single atomic operation.
+   *
+   * All enrollments are inserted inside one database transaction: if any
+   * course fails validation or insertion, every insert in the batch is rolled
+   * back and the error is rethrown. Side effects (cache invalidation, events,
+   * metrics, referral rewards) are only applied after the transaction commits.
+   *
+   * Courses the learner is already enrolled in are skipped rather than
+   * treated as an error, so a bundle purchase is idempotent.
+   */
+  async enrollMany(
+    userId: string,
+    courseIds: string[],
+    adminOverride = false,
+  ): Promise<Enrollment[]> {
+    const uniqueCourseIds = Array.from(new Set(courseIds));
+    if (uniqueCourseIds.length === 0) {
+      return [];
+    }
+
+    // Validate every course up front (existence, publish status, prerequisites)
+    // so a bad course aborts the batch before any row is written.
+    const courses = new Map<string, Awaited<ReturnType<CoursesService['findOne']>>>();
+    for (const courseId of uniqueCourseIds) {
+      const course = await this.coursesService.findOne(courseId);
+      if (course.status !== CourseStatus.PUBLISHED && !adminOverride) {
+        throw new ForbiddenException('Course is not open for enrollment');
+      }
+      await this.prereqService.enforcePrerequisites(userId, courseId, adminOverride);
+      courses.set(courseId, course);
+    }
+
+    const created = await this.enrollmentRepository.manager.transaction(
+      async (manager: EntityManager) => {
+        const repo = manager.getRepository(Enrollment);
+        const existing = await repo.find({
+          where: { userId, courseId: In(uniqueCourseIds) },
+        });
+        const alreadyEnrolled = new Set(existing.map((e) => e.courseId));
+
+        const toInsert: Enrollment[] = [];
+        for (const courseId of uniqueCourseIds) {
+          if (alreadyEnrolled.has(courseId)) {
+            continue;
+          }
+          const course = courses.get(courseId)!;
+          toInsert.push(
+            repo.create({
+              userId,
+              courseId,
+              enrolledVersionNumber: course.version ?? null,
+              transactionHash: null,
+            }),
+          );
+        }
+
+        if (toInsert.length === 0) {
+          return [];
+        }
+
+        // A single save call keeps the batch inside the surrounding transaction;
+        // any failure rolls back every insert.
+        return repo.save(toInsert);
+      },
+    );
+
+    // Post-commit side effects.
+    for (const enrollment of created) {
+      const courseId = enrollment.courseId;
+      const transactionHash = enrollment.transactionHash ?? null;
+
+      this.enrollmentCountCache.delete(courseId);
+
+      this.eventEmitter.emit('enrollment.created', {
+        enrollmentId: enrollment.id,
+        userId,
+        courseId,
+        enrolledAt: enrollment.enrolledAt,
+      });
+
+      this.eventEmitter.emit('course-count-changed', {
+        userId,
+        courseId,
+        enrolledAt: enrollment.enrolledAt,
+      });
+
+      this.eventEmitter.emit(
+        'enrollment.confirmed',
+        new EnrollmentConfirmedEvent({
+          enrollmentId: enrollment.id,
+          userId,
+          courseId,
+          transactionHash,
+          enrolledAt: enrollment.enrolledAt,
+        }),
+      );
+
+      this.metrics.incrementEnrollment(courseId, 'all');
+    }
+
+    if (created.length > 0) {
+      await this.rewardReferralOnFirstPurchase(userId);
+    }
+
+    return created;
   }
 
   async findByCourse(courseId: string): Promise<Enrollment[]> {
@@ -321,7 +557,7 @@ export class EnrollmentsService {
    * joined course's `difficultyLevel` is selected.
    */
   async getCompletedCourseLevels(userId: string): Promise<CourseLevel[]> {
-    const rows = await this.repo
+    const rows = await this.enrollmentRepository
       .createQueryBuilder('enrollment')
       .innerJoin('enrollment.course', 'course')
       .select('course.difficultyLevel', 'difficultyLevel')
@@ -348,6 +584,133 @@ export class EnrollmentsService {
 
     // The learner's course count changed; let badge listeners re-evaluate.
     this.eventEmitter.emit('course-count-changed', { userId, courseId });
+
+    // Automatically promote the next waitlisted student if a spot is open.
+    await this.promoteFromWaitlist(courseId);
+  }
+
+  /**
+   * Promote the first waitlisted student for a course when a spot opens.
+   *
+   * The whole promotion runs inside a transaction holding a pessimistic write
+   * lock on the course row, so concurrent spot openings for the same course
+   * are serialized and can never double-enroll the same student.
+   */
+  async promoteFromWaitlist(courseId: string): Promise<Enrollment | null> {
+    const promoted = await this.dataSource.transaction(async (manager) => {
+      // Serialize promotions for this course.
+      const course = await manager
+        .getRepository(Course)
+        .createQueryBuilder('course')
+        .setLock('pessimistic_write')
+        .where('course.id = :courseId', { courseId })
+        .getOne();
+
+      if (!course) {
+        return null;
+      }
+
+      const currentEnrollments = await manager
+        .getRepository(Enrollment)
+        .count({ where: { courseId } });
+
+      if (
+        !course.maxEnrollments ||
+        currentEnrollments >= course.maxEnrollments
+      ) {
+        return null;
+      }
+
+      // Oldest waitlist entry first (joined_at ASC).
+      const nextEntry = await manager
+        .getRepository(WaitlistEntry)
+        .createQueryBuilder('waitlist')
+        .setLock('pessimistic_write')
+        .where('waitlist.courseId = :courseId', { courseId })
+        .orderBy('waitlist.joinedAt', 'ASC')
+        .getOne();
+
+      if (!nextEntry) {
+        return null;
+      }
+
+      const studentId = nextEntry.studentId ?? nextEntry.userId;
+      if (!studentId) {
+        await manager.getRepository(WaitlistEntry).remove(nextEntry);
+        return null;
+      }
+
+      // Guard against a stale waitlist entry for an already-enrolled student.
+      const existing = await manager
+        .getRepository(Enrollment)
+        .findOne({ where: { userId: studentId, courseId } });
+
+      await manager.getRepository(WaitlistEntry).remove(nextEntry);
+
+      if (existing) {
+        return null;
+      }
+
+      const enrollment = await manager.getRepository(Enrollment).save(
+        manager.getRepository(Enrollment).create({
+          userId: studentId,
+          courseId,
+          enrolledVersionNumber: course.version ?? null,
+          transactionHash: null,
+        }),
+      );
+
+      return enrollment;
+    });
+
+    if (!promoted) {
+      return null;
+    }
+
+    const courseIdForEvent = promoted.courseId;
+    const studentId = promoted.userId;
+
+    // Invalidate the cached count so the promoted enrollment is reflected.
+    this.enrollmentCountCache.delete(courseIdForEvent);
+
+    // Emit the standard enrollment events for downstream listeners.
+    this.eventEmitter.emit('enrollment.created', {
+      enrollmentId: promoted.id,
+      userId: studentId,
+      courseId: courseIdForEvent,
+      enrolledAt: promoted.enrolledAt,
+    });
+
+    this.eventEmitter.emit('course-count-changed', {
+      userId: studentId,
+      courseId: courseIdForEvent,
+      enrolledAt: promoted.enrolledAt,
+    });
+
+    this.eventEmitter.emit(
+      'enrollment.confirmed',
+      new EnrollmentConfirmedEvent({
+        enrollmentId: promoted.id,
+        userId: studentId,
+        courseId: courseIdForEvent,
+        transactionHash: promoted.transactionHash ?? null,
+        enrolledAt: promoted.enrolledAt,
+      }),
+    );
+
+    this.metrics.incrementEnrollment(courseIdForEvent, 'all');
+
+    // Trigger email + push notifications for the promoted student.
+    this.eventEmitter.emit('waitlist.enrolled', {
+      enrollmentId: promoted.id,
+      studentId,
+      userId: studentId,
+      courseId: courseIdForEvent,
+      enrolledAt: promoted.enrolledAt,
+      channels: ['email', 'push'],
+    });
+
+    return promoted;
   }
 
   /**
@@ -365,6 +728,7 @@ export class EnrollmentsService {
 
     if (!enrollment.completedAt) {
       enrollment.completedAt = new Date();
+      enrollment.progressPct = 100;
       await this.enrollmentRepository.save(enrollment);
     }
 
@@ -393,6 +757,12 @@ export class EnrollmentsService {
       throw new NotFoundException(`Enrollment ${id} not found`);
     }
     await this.enrollmentRepository.remove(enrollment);
+
+    // Invalidate the cached count so the removal is reflected immediately.
+    this.enrollmentCountCache.delete(enrollment.courseId);
+
+    // A spot may have opened; try to promote the next waitlisted student.
+    await this.promoteFromWaitlist(enrollment.courseId);
   }
 
   /**

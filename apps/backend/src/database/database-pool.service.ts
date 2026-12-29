@@ -18,6 +18,18 @@ export interface DatabasePoolStatus {
   utilization: number;
 }
 
+export interface DatabasePoolHealth {
+  status: 'ok' | 'degraded' | 'error';
+  pool: {
+    total: number;
+    idle: number;
+    waiting: number;
+  };
+}
+
+const DEGRADED_WAITING_THRESHOLD = 5;
+const ERROR_WAITING_THRESHOLD = 20;
+
 @Injectable()
 export class DatabasePoolService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(DatabasePoolService.name);
@@ -39,15 +51,38 @@ export class DatabasePoolService implements OnModuleInit, OnModuleDestroy {
     if (this.logTimer) clearInterval(this.logTimer);
   }
 
-  getStatus(): DatabasePoolStatus {
+  getHealth(): DatabasePoolHealth {
+    const { total, idle, waiting } = this.readPoolCounters();
+    this.metricsService.setDatabasePoolWaitingCount(waiting);
+
+    let status: DatabasePoolHealth['status'] = 'ok';
+    if (waiting > ERROR_WAITING_THRESHOLD) {
+      status = 'error';
+    } else if (waiting > DEGRADED_WAITING_THRESHOLD) {
+      status = 'degraded';
+    }
+
+    return {
+      status,
+      pool: { total, idle, waiting },
+    };
+  }
+
+  private readPoolCounters(): { total: number; idle: number; waiting: number } {
     const pool = (this.dataSource.driver as { master?: {
       totalCount?: number;
       idleCount?: number;
       waitingCount?: number;
     } }).master;
-    const total = pool?.totalCount ?? 0;
-    const idle = pool?.idleCount ?? 0;
-    const waiting = pool?.waitingCount ?? 0;
+    return {
+      total: pool?.totalCount ?? 0,
+      idle: pool?.idleCount ?? 0,
+      waiting: pool?.waitingCount ?? 0,
+    };
+  }
+
+  getStatus(): DatabasePoolStatus {
+    const { total, idle, waiting } = this.readPoolCounters();
     const max = this.configService.get<number>('database.poolMax') ?? 20;
     const active = Math.max(0, total - idle);
 
@@ -73,6 +108,7 @@ export class DatabasePoolService implements OnModuleInit, OnModuleDestroy {
     this.metricsService.setDatabasePoolSize('idle', status.idle);
     this.metricsService.setDatabasePoolSize('active', status.active);
     this.metricsService.setDatabasePoolSize('waiting', status.waiting);
+    this.metricsService.setDatabasePoolWaitingCount(status.waiting);
     this.metricsService.setDatabasePoolUtilization(status.utilization);
     this.logger.log(
       `Database pool: ${status.active} active, ${status.idle} idle, ${status.waiting} waiting ` +

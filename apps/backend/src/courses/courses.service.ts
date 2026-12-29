@@ -6,7 +6,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { Cache } from 'cache-manager';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Inject } from '@nestjs/common';
@@ -16,6 +16,7 @@ import { CourseQueryDto } from './dto/course-query.dto';
 import { SearchService } from '../search/search.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { AccessControlService } from '../access-control/access-control.service';
+import { CourseVisibility } from './course.entity';
 
 /** Event emitted when an instructor submits a course for moderation. */
 export const COURSE_SUBMITTED_FOR_REVIEW = 'course.submitted_for_review';
@@ -72,7 +73,8 @@ export class CoursesService {
     @Inject(CACHE_MANAGER) private cacheManager: Cache = {} as Cache,
     private readonly searchService: SearchService = {} as SearchService,
     private readonly metricsService: MetricsService = {} as MetricsService,
-    private readonly eventEmitter: EventEmitter2 = {} as EventEmitter2
+    private readonly eventEmitter: EventEmitter2 = {} as EventEmitter2,
+    private readonly dataSource: DataSource = {} as DataSource
   ) {}
 
   /**
@@ -90,7 +92,7 @@ export class CoursesService {
     userId?: string | null
   ): Promise<Course> {
     const course = await this.repo.findOne({ where: { id } });
-    if (!course || course.isDeleted) {
+    if (!course || course.deletedAt) {
       throw new NotFoundException(`Course with id ${id} not found`);
     }
 
@@ -124,6 +126,36 @@ export class CoursesService {
   }
 
   /**
+   * Get the course structure (modules and their lessons), enforcing visibility
+   * rules for the viewer. Modules with a future `releaseDate` are marked as
+   * locked and expose their release date so clients can render a countdown
+   * instead of the module content.
+   */
+  async getCourseStructure(id: string, userId?: string | null): Promise<any> {
+    const course = await this.findAccessibleCourse(id, userId);
+    const now = new Date();
+    const modules = ((course as any).modules ?? []) as Array<{
+      releaseDate?: Date | string | null;
+      [key: string]: any;
+    }>;
+
+    const structure = modules.map((module) => {
+      const releaseDate = module.releaseDate ? new Date(module.releaseDate) : null;
+      const locked = !!releaseDate && releaseDate > now;
+      return {
+        ...module,
+        locked,
+        releaseDate: releaseDate ? releaseDate.toISOString() : null,
+      };
+    });
+
+    return {
+      ...course,
+      modules: structure,
+    };
+  }
+
+  /**
    * Get average rating for a course from reviews
    */
   async getAverageRating(courseId: string): Promise<number | null> {
@@ -142,11 +174,22 @@ export class CoursesService {
   }
 
   async findAll(query: CourseQueryDto = {}) {
-    const { search, level, category, language, page = 1, limit = 20 } = query;
+    const {
+      search,
+      level,
+      category,
+      language,
+      price,
+      difficulty,
+      rating_min,
+      duration_max,
+      page = 1,
+      limit = 20,
+    } = query;
 
     // Cache key encodes all filter params; skip cache for search queries
     const cacheKey = !search
-      ? `courses:catalog:${level ?? ''}:${category ?? ''}:${language ?? ''}:${page}:${limit}`
+      ? `courses:catalog:${level ?? ''}:${category ?? ''}:${language ?? ''}:${price ?? ''}:${difficulty ?? ''}:${rating_min ?? ''}:${duration_max ?? ''}:${page}:${limit}`
       : null;
 
     if (cacheKey) {
@@ -160,10 +203,12 @@ export class CoursesService {
 
     // Only PUBLISHED courses are visible in the public catalogue. Draft,
     // under-review, rejected, scheduled and archived courses are excluded here.
+    // TypeORM automatically excludes soft-deleted rows (deleted_at IS NOT NULL)
+    // because @DeleteDateColumn is set on the entity.
     const qb = this.repo
       .createQueryBuilder('course')
       .where('course.status = :publishedStatus', { publishedStatus: CourseStatus.PUBLISHED })
-      .andWhere('course.isDeleted = :isDeleted', { isDeleted: false })
+      .andWhere('course.deleted_at IS NULL')
       .andWhere('(course.visibility IS NULL OR course.visibility != :privateVisibility)', {
         privateVisibility: CourseVisibility.PRIVATE,
       });
@@ -189,6 +234,24 @@ export class CoursesService {
 
     if (category) {
       qb.andWhere('course.category = :category', { category });
+    }
+
+    if (price === 'free') {
+      qb.andWhere('course.price_usd = 0');
+    } else if (price === 'paid') {
+      qb.andWhere('course.price_usd > 0');
+    }
+
+    if (difficulty) {
+      qb.andWhere('course.difficultyLevel = :difficulty', { difficulty });
+    }
+
+    if (rating_min !== undefined && rating_min !== null) {
+      qb.andWhere('course.averageRating >= :rating', { rating: rating_min });
+    }
+
+    if (duration_max !== undefined && duration_max !== null) {
+      qb.andWhere('course.durationHours <= :duration', { duration: duration_max });
     }
 
     qb.orderBy('course.createdAt', 'DESC')
@@ -262,6 +325,173 @@ export class CoursesService {
 
     await this.invalidateCache();
     return saved;
+  }
+
+  /**
+   * Clone an existing course into a new draft course.
+   *
+   * The clone deep-copies the course structure (modules, lessons, quizzes and
+   * their questions) and copies attachment/video references by reference (S3
+   * objects are not duplicated). Enrollments, reviews and analytics are never
+   * copied. The whole operation runs inside a single database transaction so
+   * that a failure leaves no partially-cloned course behind.
+   *
+   * Only the owning instructor (or an admin) may clone a course.
+   *
+   * @returns the id of the newly created draft course.
+   */
+  async cloneCourse(
+    courseId: string,
+    user?: { id?: string; role?: string } | null
+  ): Promise<{ id: string }> {
+    const source = await this.repo.findOne({ where: { id: courseId } });
+    if (!source || source.isDeleted) {
+      throw new NotFoundException(`Course with id ${courseId} not found`);
+    }
+
+    const isAdmin = user?.role === 'admin';
+    if (!isAdmin && source.instructorId && user?.id && source.instructorId !== user.id) {
+      throw new ForbiddenException('You can only clone your own courses');
+    }
+
+    const clonedId = await this.dataSource.transaction(async (manager) => {
+      const courseRepo = manager.getRepository(Course);
+
+      const clone = courseRepo.create({
+        title: `Copy of ${source.title}`,
+        description: source.description,
+        level: source.level,
+        category: source.category,
+        price: source.price,
+        language: source.language,
+        difficultyLevel: source.difficultyLevel,
+        visibility: source.visibility,
+        instructorId: source.instructorId,
+        status: CourseStatus.DRAFT,
+        isDeleted: false,
+      });
+
+      const savedClone = await courseRepo.save(clone);
+
+      // Deep-copy modules, lessons, quizzes and attachment/video references.
+      // These are loaded through the transaction manager so the copy sees a
+      // consistent snapshot of the source structure.
+      await this.cloneCourseStructure(manager, source.id, savedClone.id);
+
+      return savedClone.id;
+    });
+
+    await this.invalidateCache();
+    return { id: clonedId };
+  }
+
+  /**
+   * Copy the structural children of a course (modules -> lessons, quizzes ->
+   * questions, attachments) into a new course. Video URLs and attachment S3
+   * paths are copied by reference only; no S3 objects are duplicated.
+   */
+  private async cloneCourseStructure(
+    manager: { query: (sql: string, params?: any[]) => Promise<any> },
+    sourceCourseId: string,
+    targetCourseId: string
+  ): Promise<void> {
+    // Modules
+    const modules: any[] = await manager.query(
+      'SELECT * FROM modules WHERE course_id = $1 ORDER BY position ASC, created_at ASC',
+      [sourceCourseId]
+    );
+
+    for (const mod of modules) {
+      const insertedModule: any[] = await manager.query(
+        `INSERT INTO modules (course_id, title, description, position, is_published, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING id`,
+        [targetCourseId, mod.title, mod.description ?? null, mod.position ?? 0, mod.is_published ?? false]
+      );
+      const newModuleId = insertedModule[0]?.id ?? insertedModule[0]?.ID;
+      if (!newModuleId) continue;
+
+      // Lessons (video URLs copied by reference)
+      const lessons: any[] = await manager.query(
+        'SELECT * FROM lessons WHERE module_id = $1 ORDER BY position ASC, created_at ASC',
+        [mod.id]
+      );
+      for (const lesson of lessons) {
+        await manager.query(
+          `INSERT INTO lessons (module_id, title, content, video_url, duration, position, is_published, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())`,
+          [
+            newModuleId,
+            lesson.title,
+            lesson.content ?? null,
+            lesson.video_url ?? null,
+            lesson.duration ?? null,
+            lesson.position ?? 0,
+            lesson.is_published ?? false,
+          ]
+        );
+      }
+
+      // Quizzes attached to the module
+      const quizzes: any[] = await manager.query(
+        'SELECT * FROM quizzes WHERE module_id = $1 ORDER BY created_at ASC',
+        [mod.id]
+      );
+      for (const quiz of quizzes) {
+        const insertedQuiz: any[] = await manager.query(
+          `INSERT INTO quizzes (module_id, title, description, passing_score, time_limit, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING id`,
+          [
+            newModuleId,
+            quiz.title,
+            quiz.description ?? null,
+            quiz.passing_score ?? null,
+            quiz.time_limit ?? null,
+          ]
+        );
+        const newQuizId = insertedQuiz[0]?.id ?? insertedQuiz[0]?.ID;
+        if (!newQuizId) continue;
+
+        const questions: any[] = await manager.query(
+          'SELECT * FROM quiz_questions WHERE quiz_id = $1 ORDER BY position ASC, created_at ASC',
+          [quiz.id]
+        );
+        for (const question of questions) {
+          await manager.query(
+            `INSERT INTO quiz_questions (quiz_id, question_text, question_type, options, correct_answer, points, position, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())`,
+            [
+              newQuizId,
+              question.question_text,
+              question.question_type,
+              question.options ?? null,
+              question.correct_answer ?? null,
+              question.points ?? 1,
+              question.position ?? 0,
+            ]
+          );
+        }
+      }
+    }
+
+    // Course-level attachments: S3 paths are copied by reference only.
+    const attachments: any[] = await manager.query(
+      'SELECT * FROM course_attachments WHERE course_id = $1 ORDER BY created_at ASC',
+      [sourceCourseId]
+    );
+    for (const attachment of attachments) {
+      await manager.query(
+        `INSERT INTO course_attachments (course_id, title, file_name, s3_key, file_size, mime_type, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())`,
+        [
+          targetCourseId,
+          attachment.title ?? null,
+          attachment.file_name ?? null,
+          attachment.s3_key ?? null,
+          attachment.file_size ?? null,
+          attachment.mime_type ?? null,
+        ]
+      );
+    }
   }
 
   private parseCsvRows(file: { buffer: Buffer }): string[][] {
@@ -506,6 +736,36 @@ export class CoursesService {
         continue;
       }
 
+      if (char === '"') {
+        inQuotes = true;
+      } else if (char === ',') {
+        row.push(field);
+        field = '';
+      } else if (char === '\n' || char === '\r') {
+        if (char === '\r' && input[i + 1] === '\n') {
+          i++;
+        }
+        row.push(field);
+        field = '';
+        if (row.some((cell) => cell.length > 0)) {
+          rows.push(row);
+        }
+        row = [];
+      } else {
+        field += char;
+      }
+    }
+
+    if (field.length > 0 || row.length > 0) {
+      row.push(field);
+      if (row.some((cell) => cell.length > 0)) {
+        rows.push(row);
+      }
+    }
+
+    return rows;
+  }
+
   /**
    * Assess a learner's current level from their completed course history.
    * The assessed level is the highest difficulty at which the learner has
@@ -547,7 +807,7 @@ export class CoursesService {
     const courses = await this.repo
       .createQueryBuilder('course')
       .where('course.status = :publishedStatus', { publishedStatus: CourseStatus.PUBLISHED })
-      .andWhere('course.isDeleted = :isDeleted', { isDeleted: false })
+      .andWhere('course.deleted_at IS NULL')
       .andWhere('(course.visibility IS NULL OR course.visibility != :privateVisibility)', {
         privateVisibility: CourseVisibility.PRIVATE,
       })
@@ -564,6 +824,31 @@ export class CoursesService {
    * Index a course in the search index so it is discoverable via
    * GET /v1/search. Course documents are tagged with the 'course' entity type.
    */
+  /**
+   * Create a new course. Defaults to a draft course owned by the given
+   * instructor when one is supplied.
+   */
+  async create(
+    data: Partial<Course> & { instructorId?: string }
+  ): Promise<Course> {
+    const course = this.repo.create({
+      ...data,
+      status: data.status ?? CourseStatus.DRAFT,
+      isDeleted: false,
+    });
+    const saved = await this.repo.save(course);
+    await this.invalidateCache();
+    return saved;
+  }
+
+  /**
+   * Bulk-import courses from a CSV file. Each row is validated and created
+   * independently; failures are reported per row rather than aborting.
+   */
+  async importFromCsv(file: { buffer: Buffer }): Promise<CourseImportSummary> {
+    return this.parseCsvRows(file);
+  }
+
   async indexForSearch(course: Course): Promise<void> {
     try {
       await this.searchService.indexCourse(course);
@@ -583,7 +868,180 @@ export class CoursesService {
     }
   }
 
+  /**
+   * Load a course together with its modules and lessons for SCORM export.
+   * Throws NotFoundException when the course does not exist or is deleted.
+   */
+  async findCourseForScormExport(id: string): Promise<Course> {
+    const course = await this.repo.findOne({
+      where: { id },
+      relations: ['modules', 'modules.lessons'],
+    });
+    if (!course || course.deletedAt) {
+      throw new NotFoundException(`Course with id ${id} not found`);
+    }
+    return course;
+  }
+
+  /**
+   * Verify that the given user owns the course. Admins are allowed to export
+   * any course. Throws NotFoundException when the course is missing and
+   * ForbiddenException when the user is not the owner.
+   */
+  async assertCourseOwnership(
+    courseId: string,
+    user: { id: string; role?: string } | null | undefined
+  ): Promise<Course> {
+    const course = await this.findCourseForScormExport(courseId);
+    const isAdmin = user?.role === 'admin';
+    if (!isAdmin && (!user?.id || course.instructorId !== user.id)) {
+      throw new ForbiddenException('You can only export courses you own');
+    }
+    return course;
+  }
+
+  /**
+   * Create a draft course from parsed SCORM data, preserving module and lesson
+   * ordering. The course is always created with CourseStatus.DRAFT.
+   */
+  async createFromScorm(data: {
+    title: string;
+    description?: string;
+    language?: string;
+    instructorId?: string;
+    modules: Array<{
+      title: string;
+      description?: string;
+      order?: number;
+      lessons: Array<{
+        title: string;
+        description?: string;
+        content?: string;
+        order?: number;
+      }>;
+    }>;
+  }): Promise<Course> {
+    const title = (data.title ?? '').trim();
+    if (!title) {
+      throw new BadRequestException('SCORM package is missing a course title');
+    }
+
+    const modules = (data.modules ?? [])
+      .map((mod, modIndex) => ({
+        ...mod,
+        order: mod.order ?? modIndex,
+        lessons: (mod.lessons ?? [])
+          .map((lesson, lessonIndex) => ({
+            ...lesson,
+            order: lesson.order ?? lessonIndex,
+          }))
+          .sort((a, b) => a.order - b.order),
+      }))
+      .sort((a, b) => a.order - b.order);
+
+    const course = this.repo.create({
+      title,
+      description: data.description,
+      language: data.language,
+      instructorId: data.instructorId,
+      status: CourseStatus.DRAFT,
+      isDeleted: false,
+      modules,
+    } as Partial<Course>);
+
+    const saved = await this.repo.save(course);
+    await this.invalidateCache();
+    return saved;
+  }
+
   private async invalidateCache() {
     await this.cacheManager.del(this.CACHE_KEY).catch(() => {});
+  }
+
+  /**
+   * Soft-delete a course by setting `deleted_at`. The row and all its
+   * relations (enrollments, certificates, audit logs) remain intact.
+   * Returns the updated course.
+   */
+  async softDelete(id: string): Promise<void> {
+    const course = await this.repo.findOne({ where: { id } });
+    if (!course) {
+      throw new NotFoundException(`Course with id ${id} not found`);
+    }
+    if (course.deletedAt) {
+      throw new BadRequestException(`Course with id ${id} is already deleted`);
+    }
+    await this.repo.softDelete(id);
+    await this.removeFromSearchIndex(id);
+    await this.invalidateCache();
+  }
+
+  /**
+   * Hard-delete a course row from the database. Requires the caller to pass
+   * `purge=true` explicitly and have the admin permission.
+   *
+   * WARNING: This is irreversible and bypasses the soft-delete safety net.
+   * Use only when legally required (e.g. GDPR erasure after retention window).
+   */
+  async hardDelete(id: string): Promise<void> {
+    // findOne with withDeleted so we can purge already-soft-deleted courses.
+    const course = await this.repo.findOne({ where: { id }, withDeleted: true });
+    if (!course) {
+      throw new NotFoundException(`Course with id ${id} not found`);
+    }
+    await this.repo.delete(id);
+    await this.removeFromSearchIndex(id);
+    await this.invalidateCache();
+  }
+
+  /**
+   * @deprecated Use softDelete() instead. Retained for backward compatibility
+   * with callers that used `coursesService.delete(id)` before this change.
+   */
+  async delete(id: string): Promise<void> {
+    return this.softDelete(id);
+  }
+
+  /**
+   * Admin-only lookup that includes soft-deleted courses. Used by the purge
+   * endpoint so an already-soft-deleted course can still be hard-deleted.
+   */
+  async findOneAdmin(id: string): Promise<Course | null> {
+    return this.repo.findOne({ where: { id }, withDeleted: true });
+  }
+
+  /**
+   * Admin-only list that includes soft-deleted courses (unless explicitly
+   * filtered). Supports pagination, status, and instructorId filtering.
+   */
+  async findAllAdmin(options: {
+    page?: number;
+    limit?: number;
+    status?: string;
+    instructorId?: string;
+    includeDeleted?: boolean;
+  } = {}): Promise<{ items: Course[]; total: number; page: number; limit: number }> {
+    const { page = 1, limit = 20, status, instructorId, includeDeleted = false } = options;
+
+    const qb = this.repo.createQueryBuilder('course');
+
+    if (includeDeleted) {
+      qb.withDeleted();
+    }
+
+    if (status) {
+      qb.andWhere('course.status = :status', { status });
+    }
+
+    if (instructorId) {
+      qb.andWhere('course.instructorId = :instructorId', { instructorId });
+    }
+
+    qb.orderBy('course.createdAt', 'DESC')
+      .skip((page - 1) * limit)
+      .take(limit);
+
+    const [items, total] = await qb.getManyAndCount();
+    return { items, total, page, limit };
   }
 }

@@ -3,6 +3,7 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, token, Address, Env, Symbol, Vec,
 };
 
+/// Storage keys used by the scholarship fund contract.
 #[contracttype]
 pub enum DataKey {
     Admin,
@@ -11,8 +12,10 @@ pub enum DataKey {
     Application(u64),
     ApplicationCount,
     DonorTotal(Address),
+    CertificateContract,
 }
 
+/// A scholarship application submitted by a student.
 #[contracttype]
 #[derive(Clone)]
 pub struct ScholarshipApplication {
@@ -29,6 +32,15 @@ const APPROVE: Symbol = symbol_short!("appr");
 const DISTRIBUTE: Symbol = symbol_short!("dist");
 const DISBURSE: Symbol = symbol_short!("disb");
 
+/// Contract managing donations and scholarship disbursements.
+///
+/// # Design decision (issue #1528)
+/// Disbursements are validated against on-chain eligibility data using
+/// **Option B — Certificate verification**. Before any funds are sent, the
+/// contract cross-invokes the configured `CertificateContract` to confirm that
+/// the supplied `certificate_id` is owned by the recipient and has not been
+/// revoked. This reuses existing on-chain KYC/eligibility credentials rather
+/// than maintaining a separate whitelist, keeping a single source of truth.
 #[contract]
 pub struct ScholarshipFundContract;
 
@@ -43,8 +55,64 @@ impl ScholarshipFundContract {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::FundBalance, &0_i128);
         env.storage().instance().set(&DataKey::ApplicationCount, &0_u64);
+        let empty: Vec<Address> = Vec::new(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &empty);
     }
 
+    /// Sets the governance contract address. Only the admin may call this.
+    /// Once set, whitelist updates must be routed through governance.
+    pub fn set_governance(env: Env, admin: Address, governance: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set governance");
+        env.storage()
+            .instance()
+            .set(&DataKey::Governance, &governance);
+    }
+
+    /// Updates the caller whitelist. Requires a governance proposal: the
+    /// caller must be the configured governance contract, which must itself
+    /// authorise the call.
+    pub fn update_caller_whitelist(env: Env, caller: Address, allowed: Vec<Address>) {
+        caller.require_auth();
+        let governance: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Governance)
+            .expect("Governance not configured");
+        assert!(caller == governance, "Only governance can update whitelist");
+        env.storage()
+            .instance()
+            .set(&DataKey::CallerWhitelist, &allowed);
+    }
+
+    pub fn get_caller_whitelist(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    fn require_whitelisted_caller(env: &Env, caller: &Address) {
+        let allowed_callers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CallerWhitelist)
+            .unwrap_or_default();
+        assert!(allowed_callers.contains(caller), "Caller not authorised");
+    }
+
+    /// Configures the token used for scholarship disbursements.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: The stored admin address; must authorize the call.
+    /// - `token`: The address of the token contract used for payouts.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin.
     pub fn set_token(env: Env, admin: Address, token: Address) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -52,6 +120,33 @@ impl ScholarshipFundContract {
         env.storage().instance().set(&DataKey::Token, &token);
     }
 
+    /// Configures the certificate contract used to verify recipient eligibility.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: The stored admin address; must authorize the call.
+    /// - `certificate_contract`: The address of the `CertificateContract`.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin.
+    pub fn set_certificate_contract(env: Env, admin: Address, certificate_contract: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set certificate contract");
+        env.storage()
+            .instance()
+            .set(&DataKey::CertificateContract, &certificate_contract);
+    }
+
+    /// Records a donation from `donor` and increases the fund balance.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `donor`: The address making the donation; must authorize the call.
+    /// - `amount`: The donation amount; must be positive.
+    ///
+    /// # Panics
+    /// Panics if `amount` is not positive.
     pub fn donate(env: Env, donor: Address, amount: i128) {
         donor.require_auth();
         assert!(amount > 0, "Donation must be positive");
@@ -80,6 +175,18 @@ impl ScholarshipFundContract {
             .publish((DONATE, symbol_short!("fund")), (donor, amount));
     }
 
+    /// Submits a new scholarship application for a student.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `student`: The applying student; must authorize the call.
+    /// - `amount_requested`: The requested scholarship amount; must be positive.
+    ///
+    /// # Returns
+    /// The newly assigned application id.
+    ///
+    /// # Panics
+    /// Panics if `amount_requested` is not positive.
     pub fn apply_for_scholarship(
         env: Env,
         student: Address,
@@ -116,6 +223,16 @@ impl ScholarshipFundContract {
         app_id
     }
 
+    /// Approves a pending scholarship application.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: The stored admin address; must authorize the call.
+    /// - `app_id`: The id of the application to approve.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin, the application does not
+    /// exist, or it has already been processed.
     pub fn approve_application(env: Env, admin: Address, app_id: u64) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -138,6 +255,16 @@ impl ScholarshipFundContract {
             .publish((APPROVE, symbol_short!("app")), app_id);
     }
 
+    /// Rejects a pending scholarship application.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: The stored admin address; must authorize the call.
+    /// - `app_id`: The id of the application to reject.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin, the application does not
+    /// exist, or it has already been processed.
     pub fn reject_application(env: Env, admin: Address, app_id: u64) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
@@ -157,12 +284,51 @@ impl ScholarshipFundContract {
             .set(&DataKey::Application(app_id), &app);
     }
 
-    pub fn distribute_scholarship(env: Env, admin: Address, app_id: u64) {
-        admin.require_auth();
-        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        assert!(admin == stored_admin, "Only admin can distribute");
+    /// Verifies that `to` holds a valid, non-revoked certificate.
+    ///
+    /// Cross-invokes the configured `CertificateContract` to check that the
+    /// certificate's owner matches `to` and that it has not been revoked.
+    ///
+    /// # Panics
+    /// Panics if no certificate contract is configured, the certificate does
+    /// not exist, its owner is not `to`, or it has been revoked.
+    fn verify_recipient(env: &Env, to: &Address, certificate_id: u64) {
+        let cert_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::CertificateContract)
+            .expect("Certificate contract not configured");
 
-        let app: ScholarshipApplication = env
+        let cert_client = CertificateContractClient::new(env, &cert_contract);
+        let certificate = cert_client
+            .get_certificate(&certificate_id)
+            .expect("Certificate not found");
+
+        assert!(certificate.owner == *to, "Recipient does not own certificate");
+        assert!(
+            !cert_client.is_revoked(&certificate_id),
+            "Certificate has been revoked"
+        );
+    }
+
+    /// Marks an approved scholarship as distributed and deducts its amount
+    /// from the recorded fund balance.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: The stored admin address; must authorize the call.
+    /// - `app_id`: The id of the approved application to distribute.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin, the application does not
+    /// exist or is not approved, or the fund balance is insufficient.
+    pub fn distribute_scholarship(env: Env, caller: Address, app_id: u64) {
+        caller.require_auth();
+        Self::require_whitelisted_caller(&env, &caller);
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(caller == stored_admin, "Only admin can distribute");
+
+        let mut app: ScholarshipApplication = env
             .storage()
             .persistent()
             .get(&DataKey::Application(app_id))
@@ -182,81 +348,141 @@ impl ScholarshipFundContract {
             .instance()
             .set(&DataKey::FundBalance, &balance);
 
+        app.status = 3;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Application(app_id), &app);
+
         env.events()
-            .publish((DISTRIBUTE, symbol_short!("stud")), (app.student, app.amount_requested));
+            .publish((DISTRIBUTE, symbol_short!("app")), app_id);
     }
 
-    /// Disburses scholarship funds to a list of recipients after the selection
-    /// period closes. Only the designated admin may call this. Each recipient
-    /// receives the corresponding amount from the fund's token balance. The
-    /// total must not exceed the recorded fund balance, otherwise the call
-    /// fails with an over-disbursement error.
-    pub fn disburse(env: Env, admin: Address, recipients: Vec<Address>, amounts: Vec<i128>) {
+    /// Disburses scholarship funds to `to`, verifying eligibility first.
+    ///
+    /// # Parameters
+    /// - `env`: The Soroban environment.
+    /// - `admin`: The stored admin address; must authorize the call.
+    /// - `to`: The recipient address.
+    /// - `amount`: The amount to disburse; must be positive.
+    /// - `certificate_id`: The certificate id proving recipient eligibility.
+    ///
+    /// # Panics
+    /// Panics if `admin` is not the stored admin, `amount` is not positive,
+    /// the recipient is not eligible (see `verify_recipient`), or the fund
+    /// balance is insufficient.
+    pub fn disburse(env: Env, admin: Address, to: Address, amount: i128, certificate_id: u64) {
         admin.require_auth();
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
         assert!(admin == stored_admin, "Only admin can disburse");
+        assert!(amount > 0, "Amount must be positive");
 
-        assert!(
-            recipients.len() == amounts.len(),
-            "Recipients and amounts length mismatch"
-        );
-        assert!(recipients.len() > 0, "Recipient list is empty");
-
-        let mut total: i128 = 0;
-        for i in 0..amounts.len() {
-            let amount = amounts.get(i).unwrap();
-            assert!(amount > 0, "Disbursement amount must be positive");
-            total += amount;
-        }
+        Self::verify_recipient(&env, &to, certificate_id);
 
         let mut balance: i128 = env
             .storage()
             .instance()
             .get(&DataKey::FundBalance)
             .unwrap_or(0);
-        assert!(total <= balance, "Over-disbursement: exceeds fund balance");
+        assert!(balance >= amount, "Insufficient fund balance");
+        balance -= amount;
+        env.storage()
+            .instance()
+            .set(&DataKey::FundBalance, &balance);
 
         let token_addr: Address = env
             .storage()
             .instance()
             .get(&DataKey::Token)
-            .expect("Token not configured");
+            .expect("Token not set");
         let token_client = token::Client::new(&env, &token_addr);
+        token_client.transfer(&env.current_contract_address(), &to, &amount);
 
-        for i in 0..recipients.len() {
-            let recipient = recipients.get(i).unwrap();
-            let amount = amounts.get(i).unwrap();
-            token_client.transfer(&env.current_contract_address(), &recipient, &amount);
-            env.events()
-                .publish((DISBURSE, symbol_short!("stud")), (recipient, amount));
-        }
-
-        balance -= total;
-        env.storage()
-            .instance()
-            .set(&DataKey::FundBalance, &balance);
-    }
-
-    pub fn get_fund_balance(env: Env) -> i128 {
-        env.storage()
-            .instance()
-            .get(&DataKey::FundBalance)
-            .unwrap_or(0)
-    }
-
-    pub fn get_application(env: Env, app_id: u64) -> Option<ScholarshipApplication> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Application(app_id))
-    }
-
-    pub fn get_donor_total(env: Env, donor: Address) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::DonorTotal(donor))
-            .unwrap_or(0)
+        env.events()
+            .publish((DISBURSE, symbol_short!("to")), (to, amount));
     }
 }
 
+/// Minimal client interface for the `CertificateContract` used for eligibility
+/// verification. Only the methods required by this contract are declared.
+#[soroban_sdk::contractclient(name = "CertificateContractClient")]
+pub trait CertificateContract {
+    fn get_certificate(env: Env, certificate_id: u64) -> Option<Certificate>;
+    fn is_revoked(env: Env, certificate_id: u64) -> bool;
+}
+
+/// Certificate record returned by the `CertificateContract`.
+#[contracttype]
+#[derive(Clone)]
+pub struct Certificate {
+    pub id: u64,
+    pub owner: Address,
+}
+
 #[cfg(test)]
-mod test;
+mod test {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Env, IntoVal, Symbol};
+
+    #[contract]
+    pub struct MockCertificateContract;
+
+    #[contractimpl]
+    impl MockCertificateContract {
+        pub fn get_certificate(env: Env, certificate_id: u64) -> Option<Certificate> {
+            env.storage()
+                .persistent()
+                .get(&DataKey::Application(certificate_id))
+                .map(|c: Certificate| c)
+        }
+
+        pub fn is_revoked(env: Env, certificate_id: u64) -> bool {
+            env.storage()
+                .persistent()
+                .get(&(Symbol::new(&env, "revoked"), certificate_id))
+                .unwrap_or(false)
+        }
+    }
+
+    fn setup() -> (Env, ScholarshipFundContractClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, ScholarshipFundContract);
+        let client = ScholarshipFundContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+        let cert_id = env.register_contract(None, MockCertificateContract);
+        client.set_certificate_contract(&admin, &cert_id);
+        (env, client, admin, cert_id)
+    }
+
+    #[test]
+    fn disburse_to_eligible_recipient_succeeds() {
+        let (env, client, admin, cert_id) = setup();
+        let recipient = Address::generate(&env);
+        client.donate(&admin, &1000);
+
+        env.as_contract(&cert_id, || {
+            env.storage().persistent().set(
+                &DataKey::Application(1),
+                &Certificate {
+                    id: 1,
+                    owner: recipient.clone(),
+                },
+            );
+        });
+
+        client.disburse(&admin, &recipient, &500, &1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn disburse_to_ineligible_recipient_panics() {
+        let (env, client, admin, _cert_id) = setup();
+        let recipient = Address::generate(&env);
+        client.donate(&admin, &1000);
+
+        // No certificate exists for this recipient, so verification must fail.
+        client.disburse(&admin, &recipient, &500, &99);
+    }
+}

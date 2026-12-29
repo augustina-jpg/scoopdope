@@ -27,6 +27,12 @@ export class User {
   @Column({ name: 'is_admin', default: false })
   isAdmin: boolean;
 
+  @Column({ name: 'erased_at', type: 'timestamp', nullable: true })
+  erasedAt: Date | null;
+
+  @Column({ name: 'erasure_scheduled_at', type: 'timestamp', nullable: true })
+  erasureScheduledAt: Date | null;
+
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
 

@@ -10,6 +10,9 @@ export class MetricsService {
   readonly bstMintedTotal: Counter;
   readonly stellarRpcLatency: Histogram;
   readonly stellarRpcTimeouts: Counter;
+  readonly stellarTransactionsTotal: Counter;
+  readonly stellarTransactionsFailedTotal: Counter;
+  readonly stellarRpcUp: Gauge;
   readonly cacheHitsTotal: Counter;
   readonly cacheMissesTotal: Counter;
   readonly healthCheckDuration: Histogram;
@@ -25,6 +28,9 @@ export class MetricsService {
   readonly recommendationsServedTotal: Counter;
   readonly activeUsersGauge: Gauge;
   readonly activeSessions: Gauge;
+  readonly pushNotificationsSentTotal: Counter;
+  readonly pushNotificationsFailedTotal: Counter;
+  readonly pushNotificationsRateLimitedTotal: Counter;
 
   constructor() {
     this.httpRequestsTotal = new Counter({
@@ -75,6 +81,27 @@ export class MetricsService {
       name: 'stellar_rpc_timeouts_total',
       help: 'Total number of timed out Stellar RPC calls',
       labelNames: ['method'],
+      registers: [register],
+    });
+
+    this.stellarTransactionsTotal = new Counter({
+      name: 'stellar_transactions_total',
+      help: 'Total number of Stellar transactions attempted (Soroban and Horizon)',
+      labelNames: ['operation'],
+      registers: [register],
+    });
+
+    this.stellarTransactionsFailedTotal = new Counter({
+      name: 'stellar_transactions_failed_total',
+      help: 'Total number of Stellar transactions that failed after retries',
+      labelNames: ['operation'],
+      registers: [register],
+    });
+
+    this.stellarRpcUp = new Gauge({
+      name: 'stellar_rpc_up',
+      help: 'Stellar network endpoint reachability (1=up, 0=down)',
+      labelNames: ['endpoint'],
       registers: [register],
     });
 
@@ -178,6 +205,25 @@ export class MetricsService {
       registers: [register],
     });
 
+    this.pushNotificationsSentTotal = new Counter({
+      name: 'push_notifications_sent_total',
+      help: 'Total push notifications successfully delivered',
+      registers: [register],
+    });
+
+    this.pushNotificationsFailedTotal = new Counter({
+      name: 'push_notifications_failed_total',
+      help: 'Total push notifications that failed permanently',
+      labelNames: ['reason'],
+      registers: [register],
+    });
+
+    this.pushNotificationsRateLimitedTotal = new Counter({
+      name: 'push_notifications_rate_limited_total',
+      help: 'Total push notification sends that hit a rate limit',
+      registers: [register],
+    });
+
     setInterval(() => {
       this.uptimeGauge.set(process.uptime());
     }, 15000);
@@ -214,6 +260,18 @@ export class MetricsService {
 
   incrementStellarRpcTimeout(method: string) {
     this.stellarRpcTimeouts.inc({ method });
+  }
+
+  incrementStellarTransaction(operation: string) {
+    this.stellarTransactionsTotal.inc({ operation });
+  }
+
+  incrementStellarTransactionFailure(operation: string) {
+    this.stellarTransactionsFailedTotal.inc({ operation });
+  }
+
+  setStellarRpcUp(endpoint: string, up: boolean) {
+    this.stellarRpcUp.set({ endpoint }, up ? 1 : 0);
   }
 
   incrementCacheHit(cache: string) {
@@ -296,5 +354,17 @@ export class MetricsService {
 
   decrementActiveSessions() {
     this.activeSessions.dec();
+  }
+
+  incrementPushSent() {
+    this.pushNotificationsSentTotal.inc();
+  }
+
+  incrementPushFailed(reason: string) {
+    this.pushNotificationsFailedTotal.inc({ reason });
+  }
+
+  incrementPushRateLimited() {
+    this.pushNotificationsRateLimitedTotal.inc();
   }
 }

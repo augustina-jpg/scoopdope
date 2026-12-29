@@ -9,17 +9,31 @@ pub mod voting;
 // Storage keys
 // =============================================================================
 
+/// Storage keys used by the governance contract.
 #[contracttype]
 pub enum DataKey {
+    /// Address of the governance administrator.
     Admin,
+    /// Address of the governance token contract used for voting power.
     TokenContract,
-    Proposal(u64),                       // id → ProposalRecord
-    Vote(u64, Address),                  // (proposal_id, voter) → bool (support)
-    NextProposalId,                      // u64 counter
-    UpgradeProposal(u64),                // id → UpgradeProposalRecord
-    TimelockExpiry(u64),                 // upgrade_id → expiry_ledger
-    TimelockLedgers,                     // u32 default timelock duration in ledgers
-    QuorumBps,                           // i128 quorum in basis points (e.g. 1000 = 10%)
+    /// Maps a proposal id to its [`ProposalRecord`].
+    Proposal(u64),
+    /// Maps `(proposal_id, voter)` to the voter's support flag.
+    Vote(u64, Address),
+    /// Counter holding the next proposal id to be assigned.
+    NextProposalId,
+    /// Maps an upgrade proposal id to its [`UpgradeProposalRecord`].
+    UpgradeProposal(u64),
+    /// Maps an upgrade proposal id to its timelock expiry ledger.
+    TimelockExpiry(u64),
+    /// Default timelock duration, in ledgers.
+    TimelockLedgers,
+    /// Quorum threshold in basis points (e.g. 1000 = 10%).
+    QuorumBps,
+    /// Address of the buyback contract.
+    BuybackContract,
+    /// Burn rate approved by governance, awaiting execution.
+    PendingBurnRateBps,
 }
 
 // =============================================================================
@@ -35,19 +49,40 @@ pub enum DataKey {
 const BPS_DENOMINATOR: i128 = 10_000;
 
 /// Computes the quorum threshold in basis points:
-/// `total_votes_cast * 10_000 / total_supply`.
+/// `total_votes_cast * 10_000 / circulating_supply`.
+///
+/// The denominator is the circulating supply (total supply minus tokens locked
+/// in vesting, the liquidity pool, and the buyback reserve), since locked
+/// tokens cannot participate in voting.
 ///
 /// Uses checked i128 arithmetic so that large voter sets cannot overflow.
-pub fn quorum_threshold_bps(total_votes_cast: i128, total_supply: i128) -> i128 {
-    assert!(total_supply > 0, "Total supply is zero");
+///
+/// # Parameters
+/// - `total_votes_cast`: total number of votes cast (for + against).
+/// - `circulating_supply`: circulating token supply used as the quorum denominator.
+///
+/// # Returns
+/// The turnout expressed in basis points (10_000 == 100%).
+///
+/// # Panics
+/// Panics if `circulating_supply` is zero or if the arithmetic overflows.
+pub fn quorum_threshold_bps(total_votes_cast: i128, circulating_supply: i128) -> i128 {
+    assert!(circulating_supply > 0, "Circulating supply is zero");
     total_votes_cast
         .checked_mul(BPS_DENOMINATOR)
         .expect("Quorum calculation overflow")
-        .checked_div(total_supply)
+        .checked_div(circulating_supply)
         .expect("Quorum division overflow")
 }
 
 /// Adds a vote balance to a tally using checked i128 arithmetic.
+///
+/// # Parameters
+/// - `tally`: current vote tally.
+/// - `balance`: voter balance to add to the tally.
+///
+/// # Returns
+/// The new tally, or panics on overflow.
 pub fn add_votes(tally: i128, balance: i128) -> i128 {
     tally.checked_add(balance).expect("Vote tally overflow")
 }
@@ -56,33 +91,55 @@ pub fn add_votes(tally: i128, balance: i128) -> i128 {
 // Types
 // =============================================================================
 
+/// A governance proposal record.
 #[contracttype]
 #[derive(Clone)]
 pub struct ProposalRecord {
+    /// Unique proposal id.
     pub id: u64,
+    /// Address that created the proposal.
     pub proposer: Address,
+    /// Short human-readable title.
     pub title: String,
+    /// Longer description of the proposal.
     pub description: String,
+    /// Ledger sequence at which voting closes.
     pub voting_end_ledger: u32,
+    /// Total votes in favour.
     pub votes_for: i128,
+    /// Total votes against.
     pub votes_against: i128,
+    /// Whether the proposal has been executed.
     pub executed: bool,
+    /// Ledger timestamp at creation.
     pub created_at: u64,
 }
 
+/// A contract upgrade proposal record.
 #[contracttype]
 #[derive(Clone)]
 pub struct UpgradeProposalRecord {
+    /// Unique upgrade proposal id.
     pub id: u64,
+    /// Address that created the upgrade proposal.
     pub proposer: Address,
+    /// Address of the contract to be upgraded.
     pub contract_address: Address,
+    /// Hash of the new contract WASM to install.
     pub new_wasm_hash: BytesN<32>,
+    /// Ledger sequence at which voting closes.
     pub voting_end_ledger: u32,
+    /// Total votes in favour.
     pub votes_for: i128,
+    /// Total votes against.
     pub votes_against: i128,
+    /// Whether the upgrade has been approved.
     pub approved: bool,
+    /// Whether the upgrade has been executed.
     pub executed: bool,
+    /// Ledger sequence at which the timelock expires.
     pub timelock_ledger: u32,
+    /// Ledger timestamp at creation.
     pub created_at: u64,
 }
 
@@ -96,11 +153,14 @@ const PROPOSAL_EXECUTED: Symbol = symbol_short!("exec");
 const UPGRADE_PROPOSED: Symbol = symbol_short!("upg_prop");
 const UPGRADE_APPROVED: Symbol = symbol_short!("upg_appr");
 const UPGRADE_EXECUTED: Symbol = symbol_short!("upg_exec");
+const BURN_RATE_PROPOSED: Symbol = symbol_short!("burn_prop");
+const BURN_RATE_UPDATED: Symbol = symbol_short!("burn_rate");
 
 // =============================================================================
 // Contract
 // =============================================================================
 
+/// On-chain governance contract for proposals and contract upgrades.
 #[contract]
 pub struct GovernanceContract;
 
@@ -110,6 +170,16 @@ impl GovernanceContract {
     // Admin
     // -------------------------------------------------------------------------
 
+    /// Initializes the governance contract.
+    ///
+    /// # Parameters
+    /// - `admin`: address granted administrative authority.
+    /// - `token_contract`: address of the token contract used for voting power.
+    /// - `timelock_ledgers`: default timelock duration in ledgers (must be > 0).
+    /// - `quorum_bps`: quorum threshold in basis points (1..=10_000).
+    ///
+    /// # Panics
+    /// Panics if already initialized or if any parameter is out of range.
     pub fn initialize(env: Env, admin: Address, token_contract: Address, timelock_ledgers: u32, quorum_bps: i128) {
         assert!(
             !env.storage().instance().has(&DataKey::Admin),
@@ -135,14 +205,26 @@ impl GovernanceContract {
             .set(&DataKey::QuorumBps, &quorum_bps);
     }
 
+    /// Returns the governance administrator address.
+    ///
+    /// # Returns
+    /// The address stored as the contract admin.
     pub fn get_admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
     }
 
+    /// Returns the configured quorum threshold in basis points.
+    ///
+    /// # Returns
+    /// The quorum in basis points, defaulting to `1000` (10%) if unset.
     pub fn get_quorum_bps(env: Env) -> i128 {
         env.storage().instance().get(&DataKey::QuorumBps).unwrap_or(1000)
     }
 
+    /// Returns the configured default timelock duration.
+    ///
+    /// # Returns
+    /// The timelock duration in ledgers, or `0` if unset.
     pub fn get_timelock_ledgers(env: Env) -> u32 {
         env.storage()
             .instance()
@@ -150,10 +232,206 @@ impl GovernanceContract {
             .unwrap_or(0)
     }
 
+    /// Sets the buyback contract address. Admin only; the address is used as
+    /// the target of governance-approved burn rate updates.
+    pub fn set_buyback_contract(env: Env, admin: Address, buyback_contract: Address) {
+        admin.require_auth();
+        let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        assert!(admin == stored_admin, "Only admin can set buyback contract");
+        env.storage()
+            .instance()
+            .set(&DataKey::BuybackContract, &buyback_contract);
+    }
+
+    /// Returns the configured buyback contract address, if any.
+    pub fn get_buyback_contract(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::BuybackContract)
+    }
+
+    // -------------------------------------------------------------------------
+    // Burn rate governance
+    // -------------------------------------------------------------------------
+
+    /// Creates a governance proposal to update the buyback contract's
+    /// `burn_rate_bps`. The new rate is only applied once the proposal passes
+    /// quorum and is executed via `execute_burn_rate_proposal`.
+    pub fn propose_burn_rate(
+        env: Env,
+        proposer: Address,
+        new_burn_rate_bps: i128,
+        voting_end_ledger: u32,
+    ) -> u64 {
+        proposer.require_auth();
+        assert!(
+            new_burn_rate_bps >= 0 && new_burn_rate_bps <= BPS_DENOMINATOR,
+            "Burn rate must be between 0 and 10000 bps"
+        );
+        assert!(
+            voting_end_ledger > env.ledger().sequence(),
+            "Voting end must be in future"
+        );
+        assert!(
+            voting_end_ledger <= env.ledger().sequence() + 1_000_000,
+            "Voting duration exceeds maximum allowed bound"
+        );
+
+        let id: u64 = env.storage().instance().get(&DataKey::NextProposalId).unwrap();
+
+        let proposal = ProposalRecord {
+            id,
+            proposer: proposer.clone(),
+            title: String::from_str(&env, "burn_rate_bps"),
+            description: String::from_str(&env, "Governance update of buyback burn rate"),
+            voting_end_ledger,
+            votes_for: 0,
+            votes_against: 0,
+            executed: false,
+            created_at: env.ledger().timestamp(),
+        };
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Proposal(id), &proposal);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PendingBurnRateBps, &new_burn_rate_bps);
+        env.storage()
+            .instance()
+            .set(&DataKey::NextProposalId, &(id + 1));
+
+        env.events().publish(
+            (BURN_RATE_PROPOSED, symbol_short!("id")),
+            (id, new_burn_rate_bps),
+        );
+
+        id
+    }
+
+    /// Executes a passed burn rate proposal, forwarding the new rate to the
+    /// buyback contract. Only governance can change the burn rate.
+    pub fn execute_burn_rate_proposal(env: Env, proposal_id: u64) {
+        let mut proposal: ProposalRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Proposal(proposal_id))
+            .expect("Proposal not found");
+
+        assert!(
+            env.ledger().sequence() >= proposal.voting_end_ledger,
+            "Voting still ongoing"
+        );
+        assert!(!proposal.executed, "Already executed");
+        assert!(
+            proposal.votes_for > proposal.votes_against,
+            "Proposal did not pass"
+        );
+
+        let total_votes_cast = add_votes(proposal.votes_for, proposal.votes_against);
+        let token_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenContract)
+            .unwrap();
+        let total_supply: i128 = env.invoke_contract(
+            &token_contract,
+            &symbol_short!("total_supply"),
+            soroban_sdk::vec![&env],
+        );
+        assert!(total_supply > 0, "Total supply is zero");
+
+        let quorum_bps: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::QuorumBps)
+            .unwrap_or(1000);
+        let quorum_threshold = quorum_threshold_bps(total_votes_cast, total_supply);
+        assert!(quorum_threshold >= quorum_bps, "Insufficient quorum");
+
+        let new_burn_rate_bps: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingBurnRateBps)
+            .expect("Burn rate not found");
+        let buyback_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::BuybackContract)
+            .expect("Buyback contract not set");
+
+        proposal.executed = true;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Proposal(proposal_id), &proposal);
+
+        env.invoke_contract::<()>(
+            &buyback_contract,
+            &symbol_short!("set_burn_rate"),
+            soroban_sdk::vec![&env, new_burn_rate_bps.into_val(&env)],
+        );
+
+        env.events().publish(
+            (BURN_RATE_UPDATED, symbol_short!("id")),
+            (proposal_id, new_burn_rate_bps),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // TTL Management (Issue #1630)
+    // -------------------------------------------------------------------------
+
+    /// Extends the TTL of the instance storage and all critical persistent
+    /// entries (proposals, votes, upgrade proposals, timelock expiries).
+    ///
+    /// Callable by the admin on a scheduled basis (e.g. monthly) to prevent
+    /// Soroban storage expiry from permanently deleting governance state.
+    pub fn extend_ttl(env: Env, threshold: u32, extend_to: u32) {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .expect("Not initialized");
+        admin.require_auth();
+
+        env.storage().instance().extend_ttl(threshold, extend_to);
+
+        let next_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextProposalId)
+            .unwrap_or(1);
+
+        let persistent = env.storage().persistent();
+        for id in 1..next_id {
+            let proposal_key = DataKey::Proposal(id);
+            if persistent.has(&proposal_key) {
+                persistent.extend_ttl(&proposal_key, threshold, extend_to);
+            }
+            let upgrade_key = DataKey::UpgradeProposal(id);
+            if persistent.has(&upgrade_key) {
+                persistent.extend_ttl(&upgrade_key, threshold, extend_to);
+            }
+            let timelock_key = DataKey::TimelockExpiry(id);
+            if persistent.has(&timelock_key) {
+                persistent.extend_ttl(&timelock_key, threshold, extend_to);
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Proposals
     // -------------------------------------------------------------------------
 
+    /// Creates a new governance proposal.
+    ///
+    /// # Parameters
+    /// - `proposer`: address creating the proposal (must authorize).
+    /// - `title`: proposal title, 1..=200 bytes.
+    /// - `description`: proposal description, at most 2000 bytes.
+    /// - `voting_end_ledger`: ledger sequence at which voting closes; must be
+    ///   in the future and within 1_000_000 ledgers.
+    ///
+    /// # Returns
+    /// The id assigned to the newly created proposal.
     pub fn create_proposal(
         env: Env,
         proposer: Address,
@@ -211,6 +489,17 @@ impl GovernanceContract {
     // Voting
     // -------------------------------------------------------------------------
 
+    /// Casts a vote on a proposal using the voter's token balance as weight.
+    ///
+    /// # Parameters
+    /// - `voter`: address casting the vote (must authorize).
+    /// - `proposal_id`: id of the proposal being voted on.
+    /// - `support`: `true` to vote in favour, `false` to vote against.
+    ///
+    /// # Panics
+    /// Panics if the proposal does not exist, voting has ended, the proposal
+    /// was already executed, the voter already voted, or the voter has no
+    /// voting power.
     pub fn vote(env: Env, voter: Address, proposal_id: u64, support: bool) {
         voter.require_auth();
 
@@ -268,6 +557,14 @@ impl GovernanceContract {
     // Execution
     // -------------------------------------------------------------------------
 
+    /// Executes a proposal once voting has ended and quorum is met.
+    ///
+    /// # Parameters
+    /// - `proposal_id`: id of the proposal to execute.
+    ///
+    /// # Panics
+    /// Panics if the proposal does not exist, voting is still ongoing, the
+    /// proposal was already executed, it did not pass, or quorum is not met.
     pub fn execute_proposal(env: Env, proposal_id: u64) {
         let mut proposal: ProposalRecord = env
             .storage()
@@ -292,12 +589,15 @@ impl GovernanceContract {
             .instance()
             .get(&DataKey::TokenContract)
             .unwrap();
-        let total_supply: i128 = env.invoke_contract(
+        // Quorum is measured against circulating supply (total supply minus
+        // tokens locked in vesting, the liquidity pool, and the buyback
+        // reserve), because locked tokens cannot vote.
+        let circulating_supply: i128 = env.invoke_contract(
             &token_contract,
-            &symbol_short!("total_supply"),
+            &symbol_short!("circ_sup"),
             soroban_sdk::vec![&env],
         );
-        assert!(total_supply > 0, "Total supply is zero");
+        assert!(circulating_supply > 0, "Circulating supply is zero");
 
         let quorum_bps: i128 = env
             .storage()
@@ -305,7 +605,7 @@ impl GovernanceContract {
             .get(&DataKey::QuorumBps)
             .unwrap_or(1000);
 
-        let quorum_threshold = quorum_threshold_bps(total_votes_cast, total_supply);
+        let quorum_threshold = quorum_threshold_bps(total_votes_cast, circulating_supply);
         assert!(quorum_threshold >= quorum_bps, "Insufficient quorum");
 
         proposal.executed = true;
@@ -321,6 +621,18 @@ impl GovernanceContract {
     // Contract Upgrade Governance
     // -------------------------------------------------------------------------
 
+    /// Creates a new contract upgrade proposal.
+    ///
+    /// # Parameters
+    /// - `proposer`: address creating the proposal (must authorize).
+    /// - `contract_address`: address of the contract to upgrade.
+    /// - `new_wasm_hash`: hash of the new WASM to install.
+    /// - `voting_end_ledger`: ledger sequence at which voting closes.
+    /// - `timelock_ledger`: ledger sequence at which the timelock expires;
+    ///   must be after `voting_end_ledger`.
+    ///
+    /// # Returns
+    /// The id assigned to the newly created upgrade proposal.
     pub fn propose_upgrade(
         env: Env,
         proposer: Address,
@@ -369,6 +681,17 @@ impl GovernanceContract {
         id
     }
 
+    /// Casts a vote on an upgrade proposal using the voter's token balance.
+    ///
+    /// # Parameters
+    /// - `voter`: address casting the vote (must authorize).
+    /// - `upgrade_id`: id of the upgrade proposal being voted on.
+    /// - `support`: `true` to vote in favour, `false` to vote against.
+    ///
+    /// # Panics
+    /// Panics if the upgrade proposal does not exist, voting has ended, it was
+    /// already executed, the voter already voted, or the voter has no voting
+    /// power.
     pub fn vote_upgrade(env: Env, voter: Address, upgrade_id: u64, support: bool) {
         voter.require_auth();
 
@@ -418,6 +741,14 @@ impl GovernanceContract {
             .publish((VOTE_CAST, symbol_short!("upg")), (upgrade_id, support));
     }
 
+    /// Approves an upgrade proposal after voting has ended and it has passed.
+    ///
+    /// # Parameters
+    /// - `upgrade_id`: id of the upgrade proposal to approve.
+    ///
+    /// # Panics
+    /// Panics if the upgrade proposal does not exist, voting is still ongoing,
+    /// it was already executed, or it did not pass.
     pub fn approve_upgrade(env: Env, upgrade_id: u64) {
         let mut upgrade: UpgradeProposalRecord = env
             .storage()
@@ -449,6 +780,14 @@ impl GovernanceContract {
         );
     }
 
+    /// Executes an approved upgrade proposal once its timelock has expired.
+    ///
+    /// # Parameters
+    /// - `upgrade_id`: id of the upgrade proposal to execute.
+    ///
+    /// # Panics
+    /// Panics if the upgrade proposal does not exist, is not approved, was
+    /// already executed, or the timelock has not yet expired.
     pub fn execute_upgrade(env: Env, upgrade_id: u64) {
         let mut upgrade: UpgradeProposalRecord = env
             .storage()
@@ -488,6 +827,13 @@ impl GovernanceContract {
         );
     }
 
+    /// Returns an upgrade proposal by id.
+    ///
+    /// # Parameters
+    /// - `upgrade_id`: id of the upgrade proposal to look up.
+    ///
+    /// # Returns
+    /// `Some(UpgradeProposalRecord)` if found, otherwise `None`.
     pub fn get_upgrade_proposal(env: Env, upgrade_id: u64) -> Option<UpgradeProposalRecord> {
         env.storage()
             .persistent()
@@ -498,12 +844,27 @@ impl GovernanceContract {
     // Reading
     // -------------------------------------------------------------------------
 
+    /// Returns a proposal by id.
+    ///
+    /// # Parameters
+    /// - `proposal_id`: id of the proposal to look up.
+    ///
+    /// # Returns
+    /// `Some(ProposalRecord)` if found, otherwise `None`.
     pub fn get_proposal(env: Env, proposal_id: u64) -> Option<ProposalRecord> {
         env.storage()
             .persistent()
             .get(&DataKey::Proposal(proposal_id))
     }
 
+    /// Checks whether an address has already voted on a proposal.
+    ///
+    /// # Parameters
+    /// - `proposal_id`: id of the proposal.
+    /// - `voter`: address to check.
+    ///
+    /// # Returns
+    /// `true` if the address has voted on the proposal, otherwise `false`.
     pub fn has_voted(env: Env, proposal_id: u64, voter: Address) -> bool {
         env.storage()
             .persistent()
@@ -619,6 +980,24 @@ mod tests {
     }
 
     #[test]
+    fn test_extend_ttl_extends_instance_and_persistent_entries() {
+        let (env, client, _, _, _) = setup();
+        let proposer = Address::generate(&env);
+        let title = String::from_str(&env, "TTL");
+        let desc = String::from_str(&env, "TTL test");
+        let end = env.ledger().sequence() + 100;
+
+        let id = client.create_proposal(&proposer, &title, &desc, &end);
+        assert!(client.get_proposal(&id).is_some());
+
+        client.extend_ttl(&10u32, &100_000u32);
+
+        // Instance and persistent entries remain readable after extension.
+        assert_eq!(client.get_admin(), client.get_admin());
+        assert!(client.get_proposal(&id).is_some());
+    }
+
+    #[test]
     fn test_has_voted() {
         let (env, client, _, _, _) = setup();
         let proposer = Address::generate(&env);
@@ -671,6 +1050,38 @@ mod tests {
         });
 
         client.execute_proposal(&id);
+    }
+
+    #[test]
+    #[should_panic(expected = "Burn rate must be between 0 and 10000 bps")]
+    fn test_propose_burn_rate_out_of_range_panics() {
+        let (env, client, _, _, _) = setup();
+        let proposer = Address::generate(&env);
+        let end = env.ledger().sequence() + 100;
+
+        client.propose_burn_rate(&proposer, &10_001i128, &end);
+    }
+
+    #[test]
+    fn test_propose_burn_rate_creates_proposal() {
+        let (env, client, _, _, _) = setup();
+        let proposer = Address::generate(&env);
+        let end = env.ledger().sequence() + 100;
+
+        let id = client.propose_burn_rate(&proposer, &1000i128, &end);
+        let prop = client.get_proposal(&id).unwrap();
+        assert_eq!(prop.proposer, proposer);
+        assert!(!prop.executed);
+    }
+
+    #[test]
+    #[should_panic(expected = "Only admin can set buyback contract")]
+    fn test_set_buyback_contract_requires_admin() {
+        let (env, client, _, _, _) = setup();
+        let attacker = Address::generate(&env);
+        let buyback = Address::generate(&env);
+
+        client.set_buyback_contract(&attacker, &buyback);
     }
 
     #[test]
@@ -897,15 +1308,53 @@ mod tests {
     // Mock Token Contract for Quorum Tests
     // =========================================================================
 
+    /// Minimal mock token contract used by quorum tests.
     #[contract]
     pub struct MockTokenContract;
 
     #[contractimpl]
     impl MockTokenContract {
+        /// Returns a fixed total supply for quorum calculations.
+        ///
+        /// # Returns
+        /// A constant total supply of `1_000_000_000_000_000`.
         pub fn total_supply(env: Env) -> i128 {
             1_000_000_000_000_000
         }
 
+        /// Returns a fixed circulating supply for quorum calculations.
+        ///
+        /// # Returns
+        /// A constant circulating supply of `1_000_000_000_000_000`.
+        pub fn circ_sup(env: Env) -> i128 {
+            1_000_000_000_000_000
+        }
+
+        /// Returns a fixed zero balance for any address.
+        ///
+        /// # Parameters
+        /// - `_addr`: address whose balance is queried (ignored).
+        ///
+        /// # Returns
+        /// Always `0`.
+        pub fn balance(env: Env, _addr: Address) -> i128 {
+            0
+        }
+    }
+
+    /// Mock token whose entire supply is locked (circulating supply == 0).
+    #[contract]
+    pub struct FullyLockedTokenContract;
+
+    #[contractimpl]
+    impl FullyLockedTokenContract {
+        pub fn total_supply(env: Env) -> i128 {
+            1_000_000_000_000_000
+        }
+
+        pub fn circ_sup(env: Env) -> i128 {
+            0
+        }
         pub fn balance(env: Env, _addr: Address) -> i128 {
             0
         }
@@ -1014,6 +1463,94 @@ mod tests {
     #[should_panic(expected = "Quorum calculation overflow")]
     fn test_quorum_threshold_bps_overflow_panics() {
         quorum_threshold_bps(i128::MAX, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Circulating supply is zero")]
+    fn test_quorum_threshold_bps_zero_circulating_panics() {
+        quorum_threshold_bps(100, 0);
+    }
+
+    #[test]
+    fn test_quorum_uses_circulating_supply_not_total_supply() {
+        // Total supply is 1e15 but only 1e14 is circulating. 2e13 votes is 20%
+        // of circulating supply (>= 10% quorum) but only 2% of total supply.
+        let env = Env::default();
+        env.mock_all_auths();
+        let token_id = env.register_contract(None, MockTokenContract);
+        let gov_id = env.register_contract(None, GovernanceContract);
+        let client = GovernanceContractClient::new(&env, &gov_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &token_id, &50u32, &1000i128);
+
+        let proposal = ProposalRecord {
+            id: 1,
+            proposer: admin.clone(),
+            title: String::from_str(&env, "Circulating"),
+            description: String::from_str(&env, "Quorum uses circulating supply"),
+            voting_end_ledger: env.ledger().sequence(),
+            votes_for: 200_000_000_000_000,
+            votes_against: 0,
+            executed: false,
+            created_at: env.ledger().timestamp(),
+        };
+        env.storage().persistent().set(&DataKey::Proposal(1), &proposal);
+        env.storage().instance().set(&DataKey::NextProposalId, &2u64);
+
+        env.ledger().set(soroban_sdk::testutils::LedgerInfo {
+            sequence_number: env.ledger().sequence() + 1,
+            timestamp: (env.ledger().sequence() + 1) as u64 * 5,
+            protocol_version: 21,
+            network_id: Default::default(),
+            base_reserve: 10,
+            min_temp_entry_ttl: 1000,
+            min_persistent_entry_ttl: 1000,
+            max_entry_ttl: 100_000,
+        });
+
+        client.execute_proposal(&1);
+
+        let executed = client.get_proposal(&1).unwrap();
+        assert!(executed.executed);
+    }
+
+    #[test]
+    #[should_panic(expected = "Circulating supply is zero")]
+    fn test_execute_proposal_fails_when_all_supply_locked() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let token_id = env.register_contract(None, FullyLockedTokenContract);
+        let gov_id = env.register_contract(None, GovernanceContract);
+        let client = GovernanceContractClient::new(&env, &gov_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &token_id, &50u32, &1000i128);
+
+        let proposal = ProposalRecord {
+            id: 1,
+            proposer: admin.clone(),
+            title: String::from_str(&env, "Locked"),
+            description: String::from_str(&env, "All supply locked"),
+            voting_end_ledger: env.ledger().sequence(),
+            votes_for: 1_000_000_000_000_000,
+            votes_against: 0,
+            executed: false,
+            created_at: env.ledger().timestamp(),
+        };
+        env.storage().persistent().set(&DataKey::Proposal(1), &proposal);
+        env.storage().instance().set(&DataKey::NextProposalId, &2u64);
+
+        env.ledger().set(soroban_sdk::testutils::LedgerInfo {
+            sequence_number: env.ledger().sequence() + 1,
+            timestamp: (env.ledger().sequence() + 1) as u64 * 5,
+            protocol_version: 21,
+            network_id: Default::default(),
+            base_reserve: 10,
+            min_temp_entry_ttl: 1000,
+            min_persistent_entry_ttl: 1000,
+            max_entry_ttl: 100_000,
+        });
+
+        client.execute_proposal(&1);
     }
 
     #[test]

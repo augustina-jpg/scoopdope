@@ -14,24 +14,16 @@
     "dev": "npm run dev --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "test:integration": "bash scripts/test-integration.sh",
-    "test:load": "./scripts/load-test.sh",
-    "test:mutation": "stryker run",
-    "test:mutation:report": "stryker run --reporters html",
-    "type-check": "npm run type-check --workspace=apps/backend && npm run typecheck --workspace=packages/types",
-    "prepare": "husky install",
-    "lint": "npm run lint --workspaces --if-present"
+    "test:integration": "jest --config apps/backend/test/jest-integration.json --runInBand",
+    "lint": "npm run lint --workspaces --if-present",
+    "check:licenses": "node scripts/check-licenses.js",
+    "mutation": "stryker run"
   },
   "engines": {
     "node": ">=18.0.0"
   },
   "devDependencies": {
-    "@commitlint/cli": "^18.0.0",
-    "@commitlint/config-conventional": "^18.0.0",
-    "@stryker-mutator/core": "^9.6.1",
-    "@stryker-mutator/jest-runner": "^9.6.1",
-    "@stryker-mutator/typescript-checker": "^9.6.1",
-    "husky": "^9.0.0",
+    "license-checker": "^25.0.1",
     "typescript": "^5.4.0"
   },
   "dependencies": {
